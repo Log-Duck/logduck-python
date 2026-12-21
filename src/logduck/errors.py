@@ -19,6 +19,7 @@ class LogDuckError(Exception):
         status: int | None = None,
         body: str | None = None,
         retry_after: float | None = None,
+        code: str | None = None,
     ) -> None:
         super().__init__(message)
         self.message = message
@@ -31,10 +32,17 @@ class LogDuckError(Exception):
         #: Present so the application can queue the event and send it later
         #: rather than drop it — the client itself refuses to block for a full
         #: rate-limit window.
+        #:
+        #: On ``EVENT_CAP_EXCEEDED`` it is the time until the billing cycle
+        #: resets, or ``None`` when the server did not say.
         self.retry_after = retry_after
+        #: The server's error code from the response body, e.g.
+        #: ``"EVENT_CAP_EXCEEDED"`` or ``"RATE_LIMIT_ERROR"``; ``None`` when the
+        #: body carried none or the request never got a response.
+        self.code = code
 
     def __repr__(self) -> str:
         return (
             f"LogDuckError({self.message!r}, status={self.status!r}, "
-            f"retry_after={self.retry_after!r})"
+            f"code={self.code!r}, retry_after={self.retry_after!r})"
         )

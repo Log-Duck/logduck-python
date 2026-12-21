@@ -6,7 +6,10 @@ keeps the sync and async paths from diverging.
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
+
+import pytest
 
 from logduck._policy import (
     RETRY_AFTER_FALLBACK_SECONDS,
@@ -99,3 +102,113 @@ def test_a_retry_after_in_the_past_is_clamped_to_zero() -> None:
     header = when.strftime("%a, %d %b %Y %H:%M:%S GMT")
 
     assert parse_retry_after(header) == 0.0
+
+
+# -- error bodies ----------------------------------------------------------
+
+
+def error_body(code: str, message: str = "", **details: object) -> str:
+    error: dict[str, object] = {"code": code}
+    if message:
+        error["message"] = message
+    if details:
+        error["details"] = details
+    return json.dumps({"error": error, "statusCode": 0})
+
+
+def decide_body(status: int, body: str, *, headers: dict | None = None, attempt: int = 1):
+    return decide_response(
+        status=status,
+        headers=headers or {},
+        body=body,
+        attempt=attempt,
+        max_attempts=2,
+        max_retry_delay=10_000,
+    )
+
+
+def test_the_event_cap_is_never_retried_even_when_the_wait_fits() -> None:
+    # Nothing clears the cap before the billing cycle resets, so a retry is
+    # only another request spent on the same refusal.
+    decision = decide_body(
+        429,
+        error_body("EVENT_CAP_EXCEEDED", "cap", resetsAt="2027-01-01T00:00:00.000Z"),
+        headers={"Retry-After": "5"},
+    )
+
+    assert isinstance(decision, Fail)
+    assert decision.error.code == "EVENT_CAP_EXCEEDED"
+    assert decision.error.retry_after == 5.0
+    assert decision.error.message == (
+        "Monthly event cap reached for this project; resets at 2027-01-01T00:00:00.000Z"
+    )
+
+
+def test_the_event_cap_without_retry_after_has_no_retry_after() -> None:
+    # The 60s rate-limit fallback would have a queue resend every minute until
+    # the cycle ends.
+    decision = decide_body(429, error_body("EVENT_CAP_EXCEEDED"))
+
+    assert isinstance(decision, Fail)
+    assert decision.error.retry_after is None
+    assert decision.error.message == "Monthly event cap reached for this project"
+
+
+def test_a_rate_limit_keeps_its_code_and_its_fallback() -> None:
+    decision = decide_body(429, error_body("RATE_LIMIT_ERROR", "Rate limit exceeded"), attempt=2)
+
+    assert isinstance(decision, Fail)
+    assert decision.error.code == "RATE_LIMIT_ERROR"
+    assert decision.error.retry_after == RETRY_AFTER_FALLBACK_SECONDS
+
+
+def test_a_429_with_a_body_that_is_not_json_is_a_rate_limit() -> None:
+    decision = decide_body(429, "<html>Too Many Requests</html>", headers={"Retry-After": "5"})
+
+    assert isinstance(decision, Retry)
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 413])
+def test_a_4xx_reports_the_servers_message(status: int) -> None:
+    decision = decide_body(status, error_body("SOME_CODE", "Environment is archived"))
+
+    assert isinstance(decision, Fail)
+    assert decision.error.message == "Environment is archived"
+    assert decision.error.code == "SOME_CODE"
+    assert "Environment is archived" in decision.warning
+
+
+@pytest.mark.parametrize(
+    ("status", "message"),
+    [
+        (400, "Validation error"),
+        (401, "API key missing, invalid, expired or revoked"),
+        (
+            403,
+            "Refused: the project or environment is archived, "
+            "or this key does not allow this origin",
+        ),
+        (413, "Payload too large"),
+        (404, "Request failed with status 404"),
+    ],
+)
+def test_a_4xx_without_a_server_message_gets_a_default(status: int, message: str) -> None:
+    for body in ("", "not json", "[]", '{"error":"flat string"}', '{"error":{"message":7}}'):
+        decision = decide_body(status, body)
+
+        assert isinstance(decision, Fail)
+        assert decision.error.message == message, body
+        assert decision.error.code is None
+
+
+def test_a_final_5xx_includes_the_servers_message() -> None:
+    decision = decide_body(500, error_body("INTERNAL_ERROR", "boom"), attempt=2)
+
+    assert isinstance(decision, Fail)
+    assert decision.error.message == "Request failed with status 500 after 2 attempts: boom"
+    assert decision.error.code == "INTERNAL_ERROR"
+
+
+@pytest.mark.parametrize("header", ["nan", "inf", "-inf"])
+def test_a_non_finite_retry_after_assumes_a_full_window(header: str) -> None:
+    assert parse_retry_after(header) == RETRY_AFTER_FALLBACK_SECONDS

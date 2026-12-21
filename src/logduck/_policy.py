@@ -8,10 +8,13 @@ makes the rules testable without any HTTP at all.
 
 from __future__ import annotations
 
+import json
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from typing import Any
 
 from .errors import LogDuckError
 
@@ -25,6 +28,10 @@ TRANSIENT_RETRY_SECONDS = 1.0
 #: maximum rather than retrying immediately and adding load to a server that
 #: just asked us to back off.
 RETRY_AFTER_FALLBACK_SECONDS = 60.0
+
+#: The 429 code for the project's monthly event cap, as opposed to the
+#: per-minute rate limit (``RATE_LIMIT_ERROR``).
+EVENT_CAP_EXCEEDED = "EVENT_CAP_EXCEEDED"
 
 
 @dataclass(frozen=True)
@@ -64,6 +71,27 @@ def decide_response(
     if 200 <= status < 300:
         return Succeed()
 
+    code, server_message, details = _error_info(body)
+
+    if status == 429 and code == EVENT_CAP_EXCEEDED:
+        # The project's monthly cap. Nothing clears it before the billing cycle
+        # resets, so retrying - now or after a minute - only spends requests on
+        # the same refusal. Retry-After, when present, is the time to the reset.
+        resets_at = details.get("resetsAt")
+        message = "Monthly event cap reached for this project"
+        if isinstance(resets_at, str) and resets_at:
+            message += f"; resets at {resets_at}"
+        return Fail(
+            LogDuckError(
+                message,
+                status=status,
+                body=body,
+                retry_after=_retry_after_seconds(_get_header(headers, "retry-after")),
+                code=code,
+            ),
+            f"event dropped: {message}",
+        )
+
     # 429 is the one 4xx worth retrying: the server tells us when its window
     # resets, and the unchanged Idempotency-Key makes the retry safe.
     if status == 429:
@@ -80,15 +108,16 @@ def decide_response(
                 status=status,
                 body=body,
                 retry_after=retry_after,
+                code=code,
             ),
             f"event dropped: rate limit exceeded, retry after {retry_after:.0f}s",
         )
 
     # Any other 4xx is our fault and will fail identically next time.
     if 400 <= status < 500:
-        message = _client_error_message(status)
+        message = server_message or _client_error_message(status)
         return Fail(
-            LogDuckError(message, status=status, body=body),
+            LogDuckError(message, status=status, body=body, code=code),
             f"event failed: {message}",
         )
 
@@ -98,12 +127,11 @@ def decide_response(
             f"request failed with status {status}, retrying",
         )
 
+    message = f"Request failed with status {status} after {max_attempts} attempts"
+    if server_message:
+        message += f": {server_message}"
     return Fail(
-        LogDuckError(
-            f"Request failed with status {status} after {max_attempts} attempts",
-            status=status,
-            body=body,
-        ),
+        LogDuckError(message, status=status, body=body, code=code),
         f"event failed after {max_attempts} attempts",
     )
 
@@ -122,27 +150,36 @@ def decide_transport_error(
 
 
 def parse_retry_after(header: str | None) -> float:
-    """Seconds to wait, from either form the spec allows.
+    """Seconds to wait on a rate limit, falling back to a full window.
 
     ``Retry-After`` may be delta-seconds or an HTTP-date. Treating the date
     form as unparseable would fall back to a full minute and drop events that
     were only seconds away from being sendable.
     """
+    seconds = _retry_after_seconds(header)
+    return RETRY_AFTER_FALLBACK_SECONDS if seconds is None else seconds
+
+
+def _retry_after_seconds(header: str | None) -> float | None:
+    """Seconds from either form of ``Retry-After``; ``None`` when absent or unreadable."""
     if not header:
-        return RETRY_AFTER_FALLBACK_SECONDS
+        return None
 
     try:
-        return max(0.0, float(header))
+        seconds = float(header)
     except ValueError:
         pass
+    else:
+        # float() also accepts "nan" and "inf", which no server means.
+        return max(0.0, seconds) if math.isfinite(seconds) else None
 
     try:
         when = parsedate_to_datetime(header)
     except (TypeError, ValueError):
-        return RETRY_AFTER_FALLBACK_SECONDS
+        return None
 
     if when is None:
-        return RETRY_AFTER_FALLBACK_SECONDS
+        return None
 
     # An HTTP-date without a timezone is UTC by definition.
     if when.tzinfo is None:
@@ -159,9 +196,39 @@ def _get_header(headers: Mapping[str, str], name: str) -> str | None:
     return None
 
 
+def _error_info(body: str) -> tuple[str | None, str | None, Mapping[str, Any]]:
+    """The server's ``{"error": {"code", "message", "details"}}``, as far as it is there.
+
+    Anything else - an empty body, HTML from a proxy, a different shape - gives
+    nothing rather than an error: the status alone still decides what happens.
+    """
+    try:
+        payload = json.loads(body)
+    except (ValueError, RecursionError):
+        return None, None, {}
+
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if not isinstance(error, dict):
+        return None, None, {}
+
+    code = error.get("code")
+    message = error.get("message")
+    details = error.get("details")
+    return (
+        code if isinstance(code, str) and code else None,
+        message if isinstance(message, str) and message else None,
+        details if isinstance(details, dict) else {},
+    )
+
+
 def _client_error_message(status: int) -> str:
+    """Used only when the server's body did not say what was wrong."""
     return {
         400: "Validation error",
-        401: "Invalid API key",
-        403: "API key expired or unauthorized",
+        401: "API key missing, invalid, expired or revoked",
+        403: (
+            "Refused: the project or environment is archived, "
+            "or this key does not allow this origin"
+        ),
+        413: "Payload too large",
     }.get(status, f"Request failed with status {status}")
