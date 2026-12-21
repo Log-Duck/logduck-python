@@ -7,8 +7,10 @@ import json
 import logging
 import time as _time
 import uuid
-from collections.abc import Mapping
-from datetime import datetime
+from collections.abc import Mapping, Set
+from datetime import date, datetime
+from decimal import Decimal
+from enum import Enum
 from typing import Any
 
 import httpx
@@ -30,7 +32,67 @@ _LIMITS = {
     "emoji": 10,
 }
 
+#: The most ``data`` may weigh, as compact JSON in UTF-8 bytes - the server's
+#: own rule. The whole request body is capped at 64 KiB, which leaves room for
+#: the other fields beside it.
+MAX_DATA_BYTES = 56 * 1024
+
 logger = logging.getLogger("logduck")
+
+
+class _InvalidEvent(ValueError):
+    """An event the server would refuse, caught before it is sent."""
+
+
+def _utf16_len(value: str) -> int:
+    """Length as the server counts it: UTF-16 code units, as JavaScript does.
+
+    ``len()`` counts code points, so a character outside the Basic Multilingual
+    Plane - most emoji - counts once here and twice there, and an event that
+    passed this check would come back a 400.
+    """
+    return len(value.encode("utf-16-le", "surrogatepass")) // 2
+
+
+def _json_default(value: Any) -> Any:
+    """Encode the common types ``json`` refuses, in the form the server expects.
+
+    A ``datetime`` must carry a timezone: a bare local time cannot be placed on
+    the timeline, and assuming UTC would mislabel it for every caller not
+    running in UTC, so it is refused rather than guessed at.
+    """
+    if isinstance(value, datetime):
+        if value.utcoffset() is None:
+            raise _InvalidEvent(
+                f"data contains a datetime without a timezone ({value.isoformat()}); "
+                "use an aware datetime, e.g. datetime.now(timezone.utc)"
+            )
+        return value.isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        # A JSON number, as the other SDKs send it. NaN and infinities have no
+        # JSON form and are refused by allow_nan=False.
+        return float(value)
+    if isinstance(value, uuid.UUID):
+        return str(value)
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, Set):
+        return list(value)
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
+def _dumps(value: Any) -> str:
+    # Compact, and UTF-8 rather than \u escapes: that is the form the server
+    # measures data in, and escapes would triple the size of non-Latin text.
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        allow_nan=False,
+        default=_json_default,
+    )
 
 
 class _BaseClient:
@@ -87,7 +149,7 @@ class _BaseClient:
         if not self.source:
             logger.warning("LogDuck validation failed: source is not configured")
             valid = False
-        elif len(self.source) > _LIMITS["source"]:
+        elif _utf16_len(self.source) > _LIMITS["source"]:
             logger.warning(
                 "LogDuck validation failed: source exceeds %d characters", _LIMITS["source"]
             )
@@ -103,27 +165,35 @@ class _BaseClient:
         subject: str | None,
         session_id: str | None,
         message: str | None,
+        time: datetime | str | None,
+        data: Mapping[str, Any] | None,
         emoji: str | None,
     ) -> str | None:
         if not type or not type.strip():
             return "type is required"
-        if len(type) > _LIMITS["type"]:
+        if _utf16_len(type) > _LIMITS["type"]:
             return f"type exceeds {_LIMITS['type']} characters"
         if not self.source:
             return "source is not configured"
-        if len(self.source) > _LIMITS["source"]:
+        if _utf16_len(self.source) > _LIMITS["source"]:
             return f"source exceeds {_LIMITS['source']} characters"
-        if subject is not None and len(subject) > _LIMITS["subject"]:
+        if subject is not None and _utf16_len(subject) > _LIMITS["subject"]:
             return f"subject exceeds {_LIMITS['subject']} characters"
-        if session_id is not None and len(session_id) > _LIMITS["session_id"]:
+        if session_id is not None and _utf16_len(session_id) > _LIMITS["session_id"]:
             return f"session_id exceeds {_LIMITS['session_id']} characters"
-        if message is not None and len(message) > _LIMITS["message"]:
+        if message is not None and _utf16_len(message) > _LIMITS["message"]:
             return f"message exceeds {_LIMITS['message']} characters"
-        if emoji is not None and len(emoji) > _LIMITS["emoji"]:
+        if emoji is not None and _utf16_len(emoji) > _LIMITS["emoji"]:
             return f"emoji exceeds {_LIMITS['emoji']} characters"
+        # The server requires a zone, and silently assuming UTC would mislabel
+        # every local time - datetime.now() and datetime.utcnow() are both naive.
+        if isinstance(time, datetime) and time.utcoffset() is None:
+            return "time has no timezone; use an aware datetime, e.g. datetime.now(timezone.utc)"
+        if data is not None and not isinstance(data, Mapping):
+            return "data must be a mapping"
         return None
 
-    def _payload(
+    def _body(
         self,
         type: str,
         subject: str | None,
@@ -132,7 +202,13 @@ class _BaseClient:
         time: datetime | str | None,
         data: Mapping[str, Any] | None,
         emoji: str | None,
-    ) -> dict[str, Any]:
+    ) -> bytes:
+        """The request body, serialised before anything is sent.
+
+        Data the SDK cannot encode, or that the server would refuse as too
+        large, then goes through the same failure path as any other invalid
+        event instead of surfacing as an exception from inside httpx.
+        """
         payload: dict[str, Any] = {"type": type, "source": self.source}
 
         # Absent fields are omitted rather than sent as null, so the payload
@@ -148,12 +224,52 @@ class _BaseClient:
             payload["message"] = message
         if time is not None:
             payload["time"] = time.isoformat() if isinstance(time, datetime) else time
-        if data is not None:
-            payload["data"] = dict(data)
         if emoji is not None:
             payload["emoji"] = emoji
 
-        return payload
+        body = _dumps(payload)
+        if data is not None:
+            encoded = _dumps(dict(data))
+            size = len(encoded.encode("utf-8"))
+            if size > MAX_DATA_BYTES:
+                raise _InvalidEvent(
+                    f"data is {size} bytes as JSON, over the limit of {MAX_DATA_BYTES}"
+                )
+            # Spliced in rather than serialised twice. `body` always ends in "}".
+            body = f'{body[:-1]},"data":{encoded}}}'
+
+        return body.encode("utf-8")
+
+    def _prepare(
+        self,
+        type: str,
+        subject: str | None,
+        session_id: str | None,
+        message: str | None,
+        time: datetime | str | None,
+        data: Mapping[str, Any] | None,
+        emoji: str | None,
+    ) -> bytes | None:
+        """Validate and serialise the event, or fail and return ``None``.
+
+        With ``throw_on_error`` off nothing the caller passed may escape as an
+        exception, so anything unexpected - a wrongly typed argument, a value
+        with no JSON form - is caught here and reported like a validation error.
+        """
+        cause: Exception | None = None
+        try:
+            error = self._validate_event(type, subject, session_id, message, time, data, emoji)
+            if error is None:
+                return self._body(type, subject, session_id, message, time, data, emoji)
+        except _InvalidEvent as exc:
+            error, cause = str(exc), exc
+        except Exception as exc:
+            error, cause = f"the event could not be serialised as JSON: {exc}", exc
+
+        failure = LogDuckError(error, status=400)
+        failure.__cause__ = cause
+        self._fail(failure, f"validation failed: {error}")
+        return None
 
     def _headers(self, idempotency_key: str) -> dict[str, str]:
         return {
@@ -187,9 +303,17 @@ class _BaseClient:
     def _parse(self, body: str, status: int) -> EventResponse | None:
         try:
             payload = json.loads(body)
-        except (ValueError, TypeError) as exc:
+        except (ValueError, RecursionError) as exc:
             self._fail(
                 LogDuckError(f"Failed to parse response: {exc}", status=status, body=body),
+                "event failed: could not parse response",
+            )
+            return None
+        if not isinstance(payload, Mapping):
+            self._fail(
+                LogDuckError(
+                    "Failed to parse response: expected a JSON object", status=status, body=body
+                ),
                 "event failed: could not parse response",
             )
             return None
@@ -204,6 +328,19 @@ class _BaseClient:
             max_attempts=self._max_attempts,
             max_retry_delay=self.max_retry_delay,
         )
+
+    @staticmethod
+    def _unexpected(exc: Exception) -> Decision:
+        """A failure that is neither a response nor a network error.
+
+        Something the SDK did not anticipate - an API key httpx refuses as a
+        header value, a bug in a custom transport. Retrying would most likely
+        meet it again, so it fails at once, but like everything else rather
+        than escaping.
+        """
+        error = LogDuckError(f"Request failed: {exc}")
+        error.__cause__ = exc
+        return Fail(error, f"event failed: {exc}")
 
 
 def _idempotency_key() -> str:
@@ -248,25 +385,25 @@ class LogDuckClient(_BaseClient):
         Returns the created event, or ``None`` when the send failed and
         ``throw_on_error`` is off (the default).
         """
-        error = self._validate_event(type, subject, session_id, message, emoji)
-        if error is not None:
-            self._fail(LogDuckError(error, status=400), f"validation failed: {error}")
+        body = self._prepare(type, subject, session_id, message, time, data, emoji)
+        if body is None:
             return None
 
         # One key for the whole call, reused across retries: that is what makes
         # a retry safe, since the server deduplicates on it.
         key = _idempotency_key()
-        payload = self._payload(type, subject, session_id, message, time, data, emoji)
 
         for attempt in range(1, self._max_attempts + 1):
             try:
                 response = self._http.post(
-                    self._url, json=payload, headers=self._headers(key), timeout=self.timeout
+                    self._url, content=body, headers=self._headers(key), timeout=self.timeout
                 )
             except httpx.HTTPError as exc:
                 decision = decide_transport_error(
                     exc=exc, attempt=attempt, max_attempts=self._max_attempts
                 )
+            except Exception as exc:
+                decision = self._unexpected(exc)
             else:
                 decision = self._decide(response, attempt)
                 if isinstance(decision, Succeed):
@@ -324,24 +461,31 @@ class AsyncLogDuckClient(_BaseClient):
         data: Mapping[str, Any] | None = None,
         emoji: str | None = None,
     ) -> EventResponse | None:
-        """Send one event. See :meth:`LogDuckClient.send`."""
-        error = self._validate_event(type, subject, session_id, message, emoji)
-        if error is not None:
-            self._fail(LogDuckError(error, status=400), f"validation failed: {error}")
+        """Send one event. See :meth:`LogDuckClient.send`.
+
+        Cancelling the task cancels the send: :class:`asyncio.CancelledError`
+        propagates whatever ``throw_on_error`` says, because it is the caller's
+        decision rather than a failure.
+        """
+        body = self._prepare(type, subject, session_id, message, time, data, emoji)
+        if body is None:
             return None
 
         key = _idempotency_key()
-        payload = self._payload(type, subject, session_id, message, time, data, emoji)
 
         for attempt in range(1, self._max_attempts + 1):
+            # CancelledError is a BaseException, so neither handler below
+            # catches it and a cancelled send stays cancelled.
             try:
                 response = await self._http.post(
-                    self._url, json=payload, headers=self._headers(key), timeout=self.timeout
+                    self._url, content=body, headers=self._headers(key), timeout=self.timeout
                 )
             except httpx.HTTPError as exc:
                 decision = decide_transport_error(
                     exc=exc, attempt=attempt, max_attempts=self._max_attempts
                 )
+            except Exception as exc:
+                decision = self._unexpected(exc)
             else:
                 decision = self._decide(response, attempt)
                 if isinstance(decision, Succeed):

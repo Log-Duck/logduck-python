@@ -7,8 +7,13 @@ assumed to follow from the shared module.
 
 from __future__ import annotations
 
+import asyncio
 import json
-from datetime import UTC, datetime
+import logging
+import uuid
+from datetime import UTC, date, datetime, timedelta, timezone
+from decimal import Decimal
+from enum import Enum
 
 import httpx
 import pytest
@@ -191,6 +196,174 @@ def test_accepts_a_well_formed_configuration(client: LogDuckClient) -> None:
     assert client.validate_configuration() is True
 
 
+# -- data and time ---------------------------------------------------------
+
+
+class Plan(Enum):
+    PRO = "pro"
+
+
+@respx.mock
+def test_serialises_the_common_python_types_in_data(client: LogDuckClient) -> None:
+    # datetime, Decimal and UUID made httpx raise TypeError straight through
+    # send(), breaking the promise that it never raises by default.
+    route = respx.post(ENDPOINT).mock(return_value=accepted())
+    order_id = uuid.UUID("12345678-1234-5678-1234-567812345678")
+
+    result = client.send(
+        "order.placed",
+        data={
+            "created": datetime(2026, 8, 2, 9, 0, tzinfo=timezone(timedelta(hours=2))),
+            "due": date(2026, 9, 1),
+            "total": Decimal("49.99"),
+            "id": order_id,
+            "plan": Plan.PRO,
+            "tags": {"new"},
+            "pair": (1, 2),
+        },
+    )
+
+    assert result is not None
+    assert json.loads(route.calls[0].request.content)["data"] == {
+        "created": "2026-08-02T09:00:00+02:00",
+        "due": "2026-09-01",
+        "total": 49.99,
+        "id": "12345678-1234-5678-1234-567812345678",
+        "plan": "pro",
+        "tags": ["new"],
+        "pair": [1, 2],
+    }
+
+
+@respx.mock
+def test_sends_compact_utf8_json(client: LogDuckClient) -> None:
+    # The form the server measures data in; \u escapes would inflate it.
+    route = respx.post(ENDPOINT).mock(return_value=accepted())
+
+    client.send("order.placed", data={"city": "Tromsø"})
+
+    content = route.calls[0].request.content
+    assert '"data":{"city":"Tromsø"}'.encode() in content
+    assert b": " not in content and b", " not in content
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"created": datetime(2026, 8, 2, 9, 0)},  # naive: the server requires a zone
+        {"opaque": object()},
+        {"ratio": float("nan")},
+        {"total": Decimal("Infinity")},
+        {uuid.uuid4(): "key that is not a string"},
+        {"lone": "\ud800"},
+    ],
+)
+@respx.mock
+def test_data_it_cannot_send_fails_instead_of_raising(data: dict, client: LogDuckClient) -> None:
+    route = respx.post(ENDPOINT).mock(return_value=accepted())
+
+    assert client.send("order.placed", data=data) is None
+    assert not route.called
+
+
+@respx.mock
+def test_data_it_cannot_send_raises_a_logduck_error_when_asked(
+    strict_client: LogDuckClient,
+) -> None:
+    route = respx.post(ENDPOINT).mock(return_value=accepted())
+
+    with pytest.raises(LogDuckError) as excinfo:
+        strict_client.send("order.placed", data={"opaque": object()})
+
+    assert excinfo.value.status == 400
+    assert isinstance(excinfo.value.__cause__, TypeError)
+    assert not route.called
+
+
+@respx.mock
+def test_a_naive_datetime_in_data_says_what_to_do(strict_client: LogDuckClient) -> None:
+    respx.post(ENDPOINT).mock(return_value=accepted())
+
+    with pytest.raises(LogDuckError, match="without a timezone"):
+        strict_client.send("order.placed", data={"at": datetime(2026, 8, 2, 9, 0)})
+
+
+def _data_of_size(size: int) -> dict[str, str]:
+    # {"k":"..."} is 8 bytes of framing around the value.
+    return {"k": "x" * (size - 8)}
+
+
+@respx.mock
+def test_data_at_the_size_limit_is_sent(client: LogDuckClient) -> None:
+    route = respx.post(ENDPOINT).mock(return_value=accepted())
+
+    assert client.send("order.placed", data=_data_of_size(57_344)) is not None
+    assert route.called
+
+
+@respx.mock
+def test_data_over_the_size_limit_is_refused_before_sending(
+    strict_client: LogDuckClient,
+) -> None:
+    route = respx.post(ENDPOINT).mock(return_value=accepted())
+
+    with pytest.raises(LogDuckError, match="57345 bytes"):
+        strict_client.send("order.placed", data=_data_of_size(57_345))
+
+    assert not route.called
+
+
+@respx.mock
+def test_the_size_limit_counts_utf8_bytes_not_characters(client: LogDuckClient) -> None:
+    route = respx.post(ENDPOINT).mock(return_value=accepted())
+
+    # 28,670 two-byte characters: under the limit in characters, over it in bytes.
+    assert client.send("order.placed", data={"k": "ø" * 28_670}) is None
+    assert not route.called
+
+
+@respx.mock
+def test_data_that_is_not_a_mapping_fails_instead_of_raising(client: LogDuckClient) -> None:
+    route = respx.post(ENDPOINT).mock(return_value=accepted())
+
+    assert client.send("order.placed", data=[1, 2, 3]) is None  # type: ignore[arg-type]
+    assert not route.called
+
+
+@respx.mock
+def test_a_wrongly_typed_argument_fails_instead_of_raising(client: LogDuckClient) -> None:
+    route = respx.post(ENDPOINT).mock(return_value=accepted())
+
+    assert client.send("order.placed", subject=42) is None  # type: ignore[arg-type]
+    assert not route.called
+
+
+@respx.mock
+def test_refuses_a_time_without_a_timezone(strict_client: LogDuckClient) -> None:
+    # The server rejects it with a 400; assuming UTC would mislabel local times.
+    route = respx.post(ENDPOINT).mock(return_value=accepted())
+
+    with pytest.raises(LogDuckError, match="time has no timezone"):
+        strict_client.send("order.placed", time=datetime(2026, 8, 2, 9, 0))
+
+    assert not route.called
+
+
+@respx.mock
+def test_lengths_are_counted_in_utf16_code_units(client: LogDuckClient) -> None:
+    # The server counts as JavaScript does. The family emoji is 7 code points
+    # but 11 UTF-16 units, so len() let it through to a 400.
+    route = respx.post(ENDPOINT).mock(return_value=accepted())
+
+    family = "\U0001f468\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466"
+    assert client.send("order.placed", emoji=family) is None
+    assert client.send("order.placed", subject="\U0001f986" * 251) is None
+    assert not route.called
+
+    assert client.send("order.placed", subject="\U0001f986" * 250) is not None
+    assert route.call_count == 1
+
+
 # -- failure handling ------------------------------------------------------
 
 
@@ -278,6 +451,51 @@ def test_a_malformed_success_body_is_a_failure_not_a_crash(client: LogDuckClient
     assert client.send("user.signup") is None
 
 
+@pytest.mark.parametrize("body", ["[]", "null", '"ok"', "42"])
+@respx.mock
+def test_a_success_body_that_is_not_an_object_is_a_failure(
+    body: str, client: LogDuckClient
+) -> None:
+    respx.post(ENDPOINT).mock(return_value=httpx.Response(200, text=body))
+
+    assert client.send("user.signup") is None
+
+
+@respx.mock
+def test_an_unexpected_exception_from_the_transport_is_a_failure(client: LogDuckClient) -> None:
+    route = respx.post(ENDPOINT).mock(side_effect=RuntimeError("custom transport bug"))
+
+    assert client.send("user.signup") is None
+    assert route.call_count == 1  # not a network failure, so not retried
+
+
+@respx.mock
+def test_an_unexpected_exception_is_wrapped_when_throw_on_error_is_set(
+    strict_client: LogDuckClient,
+) -> None:
+    respx.post(ENDPOINT).mock(side_effect=RuntimeError("custom transport bug"))
+
+    with pytest.raises(LogDuckError, match="custom transport bug") as excinfo:
+        strict_client.send("user.signup")
+
+    assert isinstance(excinfo.value.__cause__, RuntimeError)
+
+
+@respx.mock
+def test_logs_the_servers_reason(client: LogDuckClient, caplog: pytest.LogCaptureFixture) -> None:
+    respx.post(ENDPOINT).mock(
+        return_value=httpx.Response(
+            403,
+            json={"error": {"code": "AUTHORIZATION_ERROR", "message": "Environment is archived"}},
+        )
+    )
+
+    with caplog.at_level(logging.WARNING, logger="logduck"):
+        assert client.send("user.signup") is None
+
+    assert "Environment is archived" in caplog.text
+
+
 # -- rate limits -----------------------------------------------------------
 
 
@@ -329,6 +547,32 @@ def test_assumes_a_full_window_when_retry_after_is_missing() -> None:
         client.send("user.signup")
 
     assert excinfo.value.retry_after == 60.0
+
+
+@respx.mock
+def test_the_monthly_cap_is_neither_retried_nor_waited_for() -> None:
+    route = respx.post(ENDPOINT).mock(
+        return_value=httpx.Response(
+            429,
+            json={
+                "error": {
+                    "code": "EVENT_CAP_EXCEEDED",
+                    "message": "Project event cap reached for this billing cycle",
+                    "details": {"limit": 10000, "resetsAt": "2027-01-01T00:00:00.000Z"},
+                }
+            },
+            headers={"Retry-After": "3"},
+        )
+    )
+    client = LogDuckClient(api_key="ld_k", source="s", throw_on_error=True, max_retry_delay=10)
+
+    with pytest.raises(LogDuckError) as excinfo:
+        client.send("user.signup")
+
+    assert route.call_count == 1
+    assert excinfo.value.code == "EVENT_CAP_EXCEEDED"
+    assert excinfo.value.retry_after == 3.0
+    assert "resets at 2027-01-01T00:00:00.000Z" in excinfo.value.message
 
 
 # -- the async client ------------------------------------------------------
@@ -392,3 +636,55 @@ async def test_async_client_returns_none_instead_of_raising_by_default() -> None
 
     async with AsyncLogDuckClient(api_key="ld_k", source="s") as client:
         assert await client.send("user.signup") is None
+
+
+@respx.mock
+async def test_async_client_serialises_data_and_never_raises_by_default() -> None:
+    route = respx.post(ENDPOINT).mock(return_value=accepted())
+
+    async with AsyncLogDuckClient(api_key="ld_k", source="s") as client:
+        assert await client.send("order.placed", data={"total": Decimal("1.5")}) is not None
+        assert await client.send("order.placed", data={"opaque": object()}) is None
+        assert await client.send("order.placed", time=datetime(2026, 1, 1)) is None
+
+    assert route.call_count == 1
+    assert json.loads(route.calls[0].request.content)["data"] == {"total": 1.5}
+
+
+@respx.mock
+async def test_async_client_propagates_cancellation_during_the_request() -> None:
+    # Cancelling is the caller's decision, not a network failure: it must
+    # neither be swallowed into None nor retried.
+    started = asyncio.Event()
+
+    async def hang(request: httpx.Request) -> httpx.Response:
+        started.set()
+        await asyncio.sleep(60)
+        return accepted()
+
+    route = respx.post(ENDPOINT).mock(side_effect=hang)
+
+    async with AsyncLogDuckClient(api_key="ld_k", source="s") as client:
+        task = asyncio.create_task(client.send("user.signup"))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    # respx records a call only once it returns, so the hung one never counts.
+    assert route.call_count == 0
+
+
+@respx.mock
+async def test_async_client_propagates_cancellation_during_the_retry_wait() -> None:
+    route = respx.post(ENDPOINT).mock(return_value=httpx.Response(503, text="boom"))
+
+    async with AsyncLogDuckClient(api_key="ld_k", source="s") as client:
+        task = asyncio.create_task(client.send("user.signup"))
+        while route.call_count == 0:
+            await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert route.call_count == 1
