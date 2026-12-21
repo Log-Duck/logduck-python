@@ -4,7 +4,9 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 follows [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.1.0] - Unreleased
+
+1.1.0 starts the version line LogDuck launches with. The earlier 2.x and 3.x releases were pre-launch and are being retired from the registry; their history is kept below.
 
 ### Changed
 
