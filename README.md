@@ -3,7 +3,7 @@
 Official Python SDK for [LogDuck](https://logduck.com) — send events from your
 app and get notified about the ones that matter.
 
-Python 3.11+. Sync and async clients, both built on `httpx`.
+Python 3.11+ (tested on CPython 3.11–3.15). Sync and async clients, both built on `httpx`.
 
 ```bash
 pip install logduck
@@ -55,7 +55,7 @@ logduck = LogDuckClient(
     throw_on_error=False,                   # optional, default False — True raises instead of returning None
     retry_enabled=True,                     # optional, default True  — retry once on 5xx, network errors and 429
     max_retry_delay=10.0,                   # optional, default 10.0  — never block your caller longer than this
-    timeout=30.0,                           # optional, default 30.0  — per-request timeout, seconds
+    timeout=30.0,                           # optional, default 30.0  — httpx timeout per attempt (connect, read, write), seconds
     base_url="https://api.logduck.com",     # optional — override only for a self-hosted deployment
     # http_client=httpx.Client(),           # optional — bring your own; it is not closed for you
 )
@@ -65,11 +65,19 @@ logduck.send(
     subject="order_9127",                           # optional — what the event is about, max 500 chars
     session_id="sess_8f21c",                        # optional — groups related events, max 256 chars
     message="Order placed on the Pro plan",         # optional — the push notification body, max 500 chars
-    time=datetime.now(timezone.utc),                # optional — defaults to when the server received it
-    data={"total": 4999, "currency": "NOK"},        # optional — any JSON-serialisable mapping
+    time=datetime.now(timezone.utc),                # optional — must carry a timezone; defaults to when the server received it
+    data={"total": 4999, "currency": "NOK"},        # optional — a mapping, max 56 KiB as compact JSON
     emoji="🛒",                                      # optional — shown next to the event, max 10 chars
 )
 ```
+
+Length limits count UTF-16 code units, as the server does, so most emoji count
+as two.
+
+**`data`** may also hold `datetime` and `date` (sent as ISO 8601), `Decimal`
+(as a number), `UUID` (as a string), `Enum` (as its value) and sets (as lists).
+A `datetime` without a timezone is refused, in `data` and in `time` alike: the
+server cannot place it. A `time` given as a string must include its offset.
 
 One client per process is enough. Both clients support the context-manager
 protocol, which releases the connection pool; call `close()` / `aclose()` if you
@@ -91,9 +99,11 @@ are the conventional separator.
 
 ## Errors
 
-By default `send` **never raises**. It returns `None` and logs a warning to the
-`logduck` logger — a logging SDK that raises can take down the code it was only
-meant to observe.
+By default `send` **never raises** — not for a failed request, and not for an
+event it cannot send, such as data it cannot encode. It returns `None` and logs
+a warning to the `logduck` logger — a logging SDK that raises can take down the
+code it was only meant to observe. Cancelling an async `send` still raises
+`CancelledError`.
 
 ```python
 result = logduck.send("order.placed")
@@ -127,12 +137,27 @@ event = {"type": "order.placed", "subject": "order_9127"}
 try:
     logduck.send(**event)
 except LogDuckError as error:
-    if error.retry_after is not None:
+    if error.code == "EVENT_CAP_EXCEEDED":
+        # The project's monthly cap: nothing is accepted until the cycle resets.
+        ...
+    elif error.retry_after is not None:
         # Rate limited for longer than the client will wait — queue it rather than lose it.
         retry_queue.append((event, time.time() + error.retry_after))
 ```
 
-`LogDuckError` carries `status`, `body` and `retry_after`.
+`LogDuckError` carries `message`, `status`, `code` (the server's error code),
+`body` and `retry_after`. Its message is the server's own when the response has
+one.
+
+| Status | `code` | Meaning |
+|---|---|---|
+| 400 | `VALIDATION_ERROR` | The event was refused, e.g. a `type` that breaks the naming rule. Also raised client-side, without a request and with `code` `None`, for an event the server would refuse |
+| 401 | `AUTHENTICATION_ERROR` | API key missing, invalid, expired or revoked |
+| 403 | `AUTHORIZATION_ERROR` | The project or environment is archived, or the key does not allow this origin |
+| 413 | `PAYLOAD_TOO_LARGE` | The request body is over 64 KiB |
+| 429 | `RATE_LIMIT_ERROR` | Too many events this minute; see below |
+| 429 | `EVENT_CAP_EXCEEDED` | The project's monthly event cap is reached. Never retried; `retry_after` is the time until the cycle resets, or `None` when unknown |
+| — | `None` | No response: network failure or timeout (`status` is `None`) |
 
 ## Retries and rate limits
 
@@ -151,7 +176,8 @@ that raw HTTP does not — the endpoint *requires* the header (16–36 character
 | Response | Behaviour |
 |---|---|
 | 5xx, network failure, timeout | retried once after 1 second |
-| 429 | retried once after the server's `Retry-After`, but only if that fits inside `max_retry_delay` |
+| 429 rate limit | retried once after the server's `Retry-After`, but only if that fits inside `max_retry_delay` |
+| 429 `EVENT_CAP_EXCEEDED` | never retried — nothing clears it before the billing cycle resets |
 | Any other 4xx | never retried — it will fail identically the second time |
 
 The server rate-limits each API key in fixed one-minute windows, so `Retry-After`
@@ -168,7 +194,9 @@ can never claim an origin that is not its own:
 
 | Field | |
 |---|---|
-| `requestip`, `requestagent` | The address and User-Agent the request came from |
+| `sourcetype` | `server` or `client`, from the API key, when the key says |
+| `requestip`, `requestagent` | The address and User-Agent the request came from — server keys only |
+| `requestdevice`, `requestbrowser`, `requestuaversion` | Client keys only, in place of the two above: the User-Agent classified into a device class and browser family, and the classifier's version |
 | `requestcountry`, `requestcontinent` | ISO 3166-1 alpha-2, and one of `AF`/`AN`/`AS`/`EU`/`NA`/`OC`/`SA` |
 | `requestregion` | First-level subdivision — state, province or region — by name |
 | `requestcity`, `requestcityid` | City name, and its GeoNames id, which tells Portland, Oregon from Portland, Maine |
