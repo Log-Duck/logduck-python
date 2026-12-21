@@ -3,7 +3,7 @@
 Official Python SDK for [LogDuck](https://logduck.com) — send events from your
 app and get notified about the ones that matter.
 
-Python 3.9+. Sync and async clients, both built on `httpx`.
+Python 3.11+. Sync and async clients, both built on `httpx`.
 
 ```bash
 pip install logduck

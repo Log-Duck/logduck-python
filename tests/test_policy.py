@@ -6,7 +6,7 @@ keeps the sync and async paths from diverging.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from logduck._policy import (
     RETRY_AFTER_FALLBACK_SECONDS,
@@ -88,14 +88,14 @@ def test_retry_after_accepts_delta_seconds() -> None:
 def test_retry_after_accepts_an_http_date() -> None:
     # The spec allows either form. Treating the date form as unparseable would
     # fall back to a full minute and delay events needlessly.
-    when = datetime.now(timezone.utc) + timedelta(seconds=45)
+    when = datetime.now(UTC) + timedelta(seconds=45)
     header = when.strftime("%a, %d %b %Y %H:%M:%S GMT")
 
     assert 43 <= parse_retry_after(header) <= 46
 
 
 def test_a_retry_after_in_the_past_is_clamped_to_zero() -> None:
-    when = datetime.now(timezone.utc) - timedelta(seconds=30)
+    when = datetime.now(UTC) - timedelta(seconds=30)
     header = when.strftime("%a, %d %b %Y %H:%M:%S GMT")
 
     assert parse_retry_after(header) == 0.0

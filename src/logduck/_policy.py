@@ -10,9 +10,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from typing import Optional, Union
 
 from .errors import LogDuckError
 
@@ -49,7 +48,7 @@ class Succeed:
     """The response is a 2xx; the caller parses the body."""
 
 
-Decision = Union[Retry, Fail, Succeed]
+Decision = Retry | Fail | Succeed
 
 
 def decide_response(
@@ -122,7 +121,7 @@ def decide_transport_error(
     )
 
 
-def parse_retry_after(header: Optional[str]) -> float:
+def parse_retry_after(header: str | None) -> float:
     """Seconds to wait, from either form the spec allows.
 
     ``Retry-After`` may be delta-seconds or an HTTP-date. Treating the date
@@ -147,12 +146,12 @@ def parse_retry_after(header: Optional[str]) -> float:
 
     # An HTTP-date without a timezone is UTC by definition.
     if when.tzinfo is None:
-        when = when.replace(tzinfo=timezone.utc)
+        when = when.replace(tzinfo=UTC)
 
-    return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+    return max(0.0, (when - datetime.now(UTC)).total_seconds())
 
 
-def _get_header(headers: Mapping[str, str], name: str) -> Optional[str]:
+def _get_header(headers: Mapping[str, str], name: str) -> str | None:
     """Case-insensitive lookup, since a plain dict is allowed here in tests."""
     for key, value in headers.items():
         if key.lower() == name:

@@ -8,7 +8,7 @@ assumed to follow from the shared module.
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import httpx
 import pytest
@@ -90,7 +90,7 @@ def test_source_comes_from_the_client_not_the_event() -> None:
 def test_serialises_a_datetime_to_iso_8601(client: LogDuckClient) -> None:
     route = respx.post(ENDPOINT).mock(return_value=accepted())
 
-    client.send("user.signup", time=datetime(2026, 8, 2, 9, 0, tzinfo=timezone.utc))
+    client.send("user.signup", time=datetime(2026, 8, 2, 9, 0, tzinfo=UTC))
 
     assert json.loads(route.calls[0].request.content)["time"] == "2026-08-02T09:00:00+00:00"
 

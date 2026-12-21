@@ -9,7 +9,7 @@ import time as _time
 import uuid
 from collections.abc import Mapping
 from datetime import datetime
-from typing import Any, Optional, Union
+from typing import Any
 
 import httpx
 
@@ -100,11 +100,11 @@ class _BaseClient:
     def _validate_event(
         self,
         type: str,
-        subject: Optional[str],
-        session_id: Optional[str],
-        message: Optional[str],
-        emoji: Optional[str],
-    ) -> Optional[str]:
+        subject: str | None,
+        session_id: str | None,
+        message: str | None,
+        emoji: str | None,
+    ) -> str | None:
         if not type or not type.strip():
             return "type is required"
         if len(type) > _LIMITS["type"]:
@@ -126,12 +126,12 @@ class _BaseClient:
     def _payload(
         self,
         type: str,
-        subject: Optional[str],
-        session_id: Optional[str],
-        message: Optional[str],
-        time: Optional[Union[datetime, str]],
-        data: Optional[Mapping[str, Any]],
-        emoji: Optional[str],
+        subject: str | None,
+        session_id: str | None,
+        message: str | None,
+        time: datetime | str | None,
+        data: Mapping[str, Any] | None,
+        emoji: str | None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {"type": type, "source": self.source}
 
@@ -184,7 +184,7 @@ class _BaseClient:
             raise error
         logger.warning("LogDuck %s", warning, exc_info=error)
 
-    def _parse(self, body: str, status: int) -> Optional[EventResponse]:
+    def _parse(self, body: str, status: int) -> EventResponse | None:
         try:
             payload = json.loads(body)
         except (ValueError, TypeError) as exc:
@@ -227,7 +227,7 @@ class LogDuckClient(_BaseClient):
     """
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
-        client: Optional[httpx.Client] = kwargs.pop("http_client", None)
+        client: httpx.Client | None = kwargs.pop("http_client", None)
         super().__init__(*args, **kwargs)
         self._owns_client = client is None
         self._http = client or httpx.Client(timeout=self.timeout)
@@ -236,13 +236,13 @@ class LogDuckClient(_BaseClient):
         self,
         type: str,  # shadows the builtin, but it is the wire field name and reads well as a kwarg
         *,
-        subject: Optional[str] = None,
-        session_id: Optional[str] = None,
-        message: Optional[str] = None,
-        time: Optional[Union[datetime, str]] = None,
-        data: Optional[Mapping[str, Any]] = None,
-        emoji: Optional[str] = None,
-    ) -> Optional[EventResponse]:
+        subject: str | None = None,
+        session_id: str | None = None,
+        message: str | None = None,
+        time: datetime | str | None = None,
+        data: Mapping[str, Any] | None = None,
+        emoji: str | None = None,
+    ) -> EventResponse | None:
         """Send one event.
 
         Returns the created event, or ``None`` when the send failed and
@@ -308,7 +308,7 @@ class AsyncLogDuckClient(_BaseClient):
     """
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
-        client: Optional[httpx.AsyncClient] = kwargs.pop("http_client", None)
+        client: httpx.AsyncClient | None = kwargs.pop("http_client", None)
         super().__init__(*args, **kwargs)
         self._owns_client = client is None
         self._http = client or httpx.AsyncClient(timeout=self.timeout)
@@ -317,13 +317,13 @@ class AsyncLogDuckClient(_BaseClient):
         self,
         type: str,  # shadows the builtin, but it is the wire field name and reads well as a kwarg
         *,
-        subject: Optional[str] = None,
-        session_id: Optional[str] = None,
-        message: Optional[str] = None,
-        time: Optional[Union[datetime, str]] = None,
-        data: Optional[Mapping[str, Any]] = None,
-        emoji: Optional[str] = None,
-    ) -> Optional[EventResponse]:
+        subject: str | None = None,
+        session_id: str | None = None,
+        message: str | None = None,
+        time: datetime | str | None = None,
+        data: Mapping[str, Any] | None = None,
+        emoji: str | None = None,
+    ) -> EventResponse | None:
         """Send one event. See :meth:`LogDuckClient.send`."""
         error = self._validate_event(type, subject, session_id, message, emoji)
         if error is not None:
