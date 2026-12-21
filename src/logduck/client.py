@@ -363,11 +363,29 @@ class LogDuckClient(_BaseClient):
     :meth:`close`, to release the underlying connection pool.
     """
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        client: httpx.Client | None = kwargs.pop("http_client", None)
-        super().__init__(*args, **kwargs)
-        self._owns_client = client is None
-        self._http = client or httpx.Client(timeout=self.timeout)
+    def __init__(
+        self,
+        api_key: str,
+        source: str,
+        *,
+        throw_on_error: bool = False,
+        retry_enabled: bool = True,
+        max_retry_delay: float = 10.0,
+        timeout: float = 30.0,
+        base_url: str = DEFAULT_BASE_URL,
+        http_client: httpx.Client | None = None,
+    ) -> None:
+        super().__init__(
+            api_key,
+            source,
+            throw_on_error=throw_on_error,
+            retry_enabled=retry_enabled,
+            max_retry_delay=max_retry_delay,
+            timeout=timeout,
+            base_url=base_url,
+        )
+        self._owns_client = http_client is None
+        self._http = http_client or httpx.Client(timeout=self.timeout)
 
     def send(
         self,
@@ -444,11 +462,29 @@ class AsyncLogDuckClient(_BaseClient):
     to record that something happened.
     """
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        client: httpx.AsyncClient | None = kwargs.pop("http_client", None)
-        super().__init__(*args, **kwargs)
-        self._owns_client = client is None
-        self._http = client or httpx.AsyncClient(timeout=self.timeout)
+    def __init__(
+        self,
+        api_key: str,
+        source: str,
+        *,
+        throw_on_error: bool = False,
+        retry_enabled: bool = True,
+        max_retry_delay: float = 10.0,
+        timeout: float = 30.0,
+        base_url: str = DEFAULT_BASE_URL,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        super().__init__(
+            api_key,
+            source,
+            throw_on_error=throw_on_error,
+            retry_enabled=retry_enabled,
+            max_retry_delay=max_retry_delay,
+            timeout=timeout,
+            base_url=base_url,
+        )
+        self._owns_client = http_client is None
+        self._http = http_client or httpx.AsyncClient(timeout=self.timeout)
 
     async def send(
         self,

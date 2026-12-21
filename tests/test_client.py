@@ -8,6 +8,7 @@ assumed to follow from the shared module.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import uuid
@@ -194,6 +195,35 @@ def test_flags_an_api_key_without_the_ld_prefix() -> None:
 
 def test_accepts_a_well_formed_configuration(client: LogDuckClient) -> None:
     assert client.validate_configuration() is True
+
+
+@pytest.mark.parametrize("cls", [LogDuckClient, AsyncLogDuckClient])
+def test_the_constructor_signature_lists_every_option(cls: type) -> None:
+    # (*args, **kwargs) hid every option from IDEs, type checkers and help().
+    params = inspect.signature(cls).parameters
+
+    assert list(params) == [
+        "api_key",
+        "source",
+        "throw_on_error",
+        "retry_enabled",
+        "max_retry_delay",
+        "timeout",
+        "base_url",
+        "http_client",
+    ]
+    assert params["max_retry_delay"].default == 10.0
+    assert params["http_client"].kind is inspect.Parameter.KEYWORD_ONLY
+
+
+@respx.mock
+def test_api_key_and_source_can_still_be_passed_positionally() -> None:
+    route = respx.post(ENDPOINT).mock(return_value=accepted())
+
+    with LogDuckClient("ld_k", "positional", http_client=httpx.Client()) as client:
+        client.send("user.signup")
+
+    assert json.loads(route.calls[0].request.content)["source"] == "positional"
 
 
 # -- data and time ---------------------------------------------------------
