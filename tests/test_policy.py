@@ -212,3 +212,28 @@ def test_a_final_5xx_includes_the_servers_message() -> None:
 @pytest.mark.parametrize("header", ["nan", "inf", "-inf"])
 def test_a_non_finite_retry_after_assumes_a_full_window(header: str) -> None:
     assert parse_retry_after(header) == RETRY_AFTER_FALLBACK_SECONDS
+
+
+@pytest.mark.parametrize("status", [301, 302, 307, 308])
+def test_a_redirect_is_not_retried_and_names_the_target(status: int) -> None:
+    decision = decide(status, headers={"Location": "https://example.invalid/v1/events"})
+
+    assert isinstance(decision, Fail)
+    assert decision.error.status == status
+    assert decision.error.message == (
+        f"Request was redirected with status {status} to "
+        "https://example.invalid/v1/events; check base_url"
+    )
+
+
+def test_a_retry_that_does_not_fit_the_budget_is_not_attempted() -> None:
+    def with_remaining(status: int, remaining: float, headers: dict | None = None):
+        return decide_response(
+            status=status, headers=headers or {}, body="", attempt=1, max_attempts=2,
+            max_retry_delay=10.0, remaining=remaining,
+        )
+
+    assert isinstance(with_remaining(503, 1.5), Retry)
+    assert isinstance(with_remaining(503, 1.0), Fail)  # must end before the budget does
+    assert isinstance(with_remaining(429, 6.0, {"Retry-After": "5"}), Retry)
+    assert isinstance(with_remaining(429, 4.0, {"Retry-After": "5"}), Fail)

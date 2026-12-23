@@ -123,6 +123,19 @@ def decide_response(
             f"event dropped: rate limit exceeded, retry after {retry_after:.0f}s",
         )
 
+    # A redirect is never followed: the POST would have to be replayed against
+    # a URL nobody configured. It is a wrong base_url, and retrying meets it again.
+    if status < 400:
+        location = _get_header(headers, "location")
+        message = f"Request was redirected with status {status}"
+        if location:
+            message += f" to {location}"
+        message += "; check base_url"
+        return Fail(
+            LogDuckError(message, status=status, body=body, code=code),
+            f"event failed: {message}",
+        )
+
     # Any other 4xx is our fault and will fail identically next time.
     if 400 <= status < 500:
         message = server_message or _client_error_message(status)
