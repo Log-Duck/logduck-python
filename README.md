@@ -56,7 +56,7 @@ logduck = LogDuckClient(
     retry_enabled=True,                     # optional, default True  — retry once on 5xx, network errors and 429
     max_retry_delay=10.0,                   # optional, default 10.0  — the longest wait for a retry, seconds
     timeout=30.0,                           # optional, default 30.0  — the limit on one attempt as a whole, seconds
-    base_url="https://api.logduck.com",     # optional — override only for a self-hosted deployment
+    base_url="https://api.logduck.com",     # optional — override only for a self-hosted deployment; https, or http for localhost
     # http_client=httpx.Client(),           # optional — bring your own; it is not closed for you
 )
 
@@ -78,6 +78,11 @@ as two.
 (as a number), `UUID` (as a string), `Enum` (as its value) and sets (as lists).
 A `datetime` without a timezone is refused, in `data` and in `time` alike: the
 server cannot place it. A `time` given as a string must include its offset.
+
+The API key is trimmed of surrounding whitespace. A key that is empty or holds a
+control character, or a `base_url` that is not an absolute http(s) URL, is a
+configuration error: `validate_configuration()` returns `False`, and every send
+fails at once without a request. The key never appears in a log line or an error.
 
 One client per process is enough, the async one included: it works across event
 loops, so a module-level `AsyncLogDuckClient` is fine under `asyncio.run` per
@@ -159,7 +164,7 @@ one.
 | 400 | `VALIDATION_ERROR` | The event was refused, e.g. a `type` that breaks the naming rule. Also raised client-side, without a request and with `code` `None`, for an event the server would refuse |
 | 401 | `AUTHENTICATION_ERROR` | API key missing, invalid, expired or revoked |
 | 403 | `AUTHORIZATION_ERROR` | The project or environment is archived, or the key does not allow this origin |
-| 413 | `PAYLOAD_TOO_LARGE` | The request body is over 64 KiB |
+| 413 | `PAYLOAD_TOO_LARGE` | The request body is over 64 KiB. Also raised client-side, without a request |
 | 429 | `RATE_LIMIT_ERROR` | Too many events this minute; see below |
 | 429 | `EVENT_CAP_EXCEEDED` | The project's monthly event cap is reached. Never retried; `retry_after` is the time until the cycle resets, or `None` when unknown |
 | — | `None` | No response: network failure or timeout (`status` is `None`) |
@@ -183,7 +188,7 @@ that raw HTTP does not — the endpoint *requires* the header (16–36 character
 | 5xx, network failure, timeout | retried once after 1 second |
 | 429 rate limit | retried once after the server's `Retry-After`, but only if that fits inside `max_retry_delay` |
 | 429 `EVENT_CAP_EXCEEDED` | never retried — nothing clears it before the billing cycle resets |
-| Any other 4xx | never retried — it will fail identically the second time |
+| Any other 4xx, or a redirect | never retried — it will fail identically the second time |
 
 The server rate-limits each API key in fixed one-minute windows, so `Retry-After`
 can be as much as 60 seconds. Blocking your caller that long is rarely
