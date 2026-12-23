@@ -40,6 +40,20 @@ MAX_DATA_BYTES = 56 * 1024
 logger = logging.getLogger("logduck")
 
 
+def _api_key_problem(api_key: str) -> str | None:
+    """Why the key cannot be sent, or ``None``. Never quotes the key itself.
+
+    A control character cannot go in a header. httpx refuses it with an error
+    that echoes the whole value, so a key read from a secret file with a
+    trailing newline would otherwise reach the logs on every send.
+    """
+    if not api_key:
+        return "API key is not configured"
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in api_key):
+        return "API key is invalid: it contains a control character"
+    return None
+
+
 class _InvalidEvent(ValueError):
     """An event the server would refuse, caught before it is sent."""
 
@@ -115,7 +129,9 @@ class _BaseClient:
     ) -> None:
         from . import __version__
 
-        self.api_key = api_key or ""
+        # Surrounding whitespace is trimmed: a key read from a file or an env
+        # var commonly carries a trailing newline, and no key contains one.
+        self.api_key = (api_key or "").strip()
         self.source = source or ""
         self.throw_on_error = throw_on_error
         self.retry_enabled = retry_enabled
@@ -124,10 +140,15 @@ class _BaseClient:
         self.base_url = (base_url or DEFAULT_BASE_URL).rstrip("/")
         self._user_agent = f"LogDuck-Python/{__version__}"
 
-        if not self.api_key:
-            logger.warning("LogDuck API key is not configured - all requests will fail")
+        key_problem = _api_key_problem(self.api_key)
+        if key_problem:
+            logger.warning("LogDuck %s - all requests will fail", key_problem)
         if not self.source:
             logger.warning("LogDuck source is not configured - all requests will fail")
+
+    def __repr__(self) -> str:
+        # Deliberately without the API key.
+        return f"{type(self).__name__}(source={self.source!r}, base_url={self.base_url!r})"
 
     # -- configuration -----------------------------------------------------
 
@@ -139,8 +160,9 @@ class _BaseClient:
         """
         valid = True
 
-        if not self.api_key:
-            logger.warning("LogDuck validation failed: API key is not configured")
+        key_problem = _api_key_problem(self.api_key)
+        if key_problem:
+            logger.warning("LogDuck validation failed: %s", key_problem)
             valid = False
         elif not self.api_key.startswith("ld_"):
             logger.warning("LogDuck validation failed: API key must start with 'ld_'")
@@ -169,6 +191,9 @@ class _BaseClient:
         data: Mapping[str, Any] | None,
         emoji: str | None,
     ) -> str | None:
+        key_problem = _api_key_problem(self.api_key)
+        if key_problem:
+            return key_problem
         if not type or not type.strip():
             return "type is required"
         if _utf16_len(type) > _LIMITS["type"]:
@@ -330,6 +355,25 @@ class _BaseClient:
         )
 
     @staticmethod
+    def _transport_failure(
+        exc: httpx.HTTPError, attempt: int, max_attempts: int
+    ) -> Decision:
+        """A request that got no response.
+
+        httpx refuses a header or URL it cannot encode with an error quoting
+        the offending value, which could be the API key, so that one is
+        reported in fixed words, carries no cause, and is not retried: it
+        would be refused identically the second time.
+        """
+        if isinstance(exc, httpx.LocalProtocolError):
+            return Fail(
+                LogDuckError("Request could not be encoded (an invalid header or URL)"),
+                "event failed: the request could not be encoded (an invalid header or URL)",
+            )
+        reason = "Request timed out" if isinstance(exc, httpx.TimeoutException) else str(exc)
+        return decide_transport_error(reason=reason, attempt=attempt, max_attempts=max_attempts)
+
+    @staticmethod
     def _unexpected(exc: Exception) -> Decision:
         """A failure that is neither a response nor a network error.
 
@@ -417,9 +461,7 @@ class LogDuckClient(_BaseClient):
                     self._url, content=body, headers=self._headers(key), timeout=self.timeout
                 )
             except httpx.HTTPError as exc:
-                decision = decide_transport_error(
-                    exc=exc, attempt=attempt, max_attempts=self._max_attempts
-                )
+                decision = self._transport_failure(exc, attempt, self._max_attempts)
             except Exception as exc:
                 decision = self._unexpected(exc)
             else:
@@ -517,9 +559,7 @@ class AsyncLogDuckClient(_BaseClient):
                     self._url, content=body, headers=self._headers(key), timeout=self.timeout
                 )
             except httpx.HTTPError as exc:
-                decision = decide_transport_error(
-                    exc=exc, attempt=attempt, max_attempts=self._max_attempts
-                )
+                decision = self._transport_failure(exc, attempt, self._max_attempts)
             except Exception as exc:
                 decision = self._unexpected(exc)
             else:

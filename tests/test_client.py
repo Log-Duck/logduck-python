@@ -718,3 +718,74 @@ async def test_async_client_propagates_cancellation_during_the_retry_wait() -> N
             await task
 
     assert route.call_count == 1
+
+
+# -- the API key -----------------------------------------------------------
+
+
+@respx.mock
+def test_trims_whitespace_around_the_api_key() -> None:
+    # A key read from a mounted secret file or an env var often ends in "\n".
+    route = respx.post(ENDPOINT).mock(return_value=accepted())
+    client = LogDuckClient(api_key="  ld_secret_key\n", source="s")
+
+    assert client.validate_configuration() is True
+    assert client.send("user.signup") is not None
+    assert route.calls[0].request.headers["x-api-key"] == "ld_secret_key"
+
+
+@pytest.mark.parametrize(
+    "key", ["ld_SECRET\r\nX-Evil: 1", "ld_SE\nCRET", "ld_SE\tCRET", "ld_SE\x7fCRET"]
+)
+@respx.mock
+def test_an_api_key_with_a_control_character_never_reaches_a_log_or_an_error(
+    key: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    route = respx.post(ENDPOINT).mock(return_value=accepted())
+
+    with caplog.at_level(logging.DEBUG, logger="logduck"):
+        client = LogDuckClient(api_key=key, source="s", max_retry_delay=0)
+        assert client.validate_configuration() is False
+        assert client.send("user.signup") is None
+
+        strict = LogDuckClient(api_key=key, source="s", throw_on_error=True)
+        with pytest.raises(LogDuckError) as excinfo:
+            strict.send("user.signup")
+
+    # Refused locally as a configuration error: no request, so nothing retried.
+    assert route.call_count == 0
+    assert excinfo.value.status == 400
+    assert "API key is invalid" in excinfo.value.message
+    for text in (caplog.text, str(excinfo.value), repr(excinfo.value), repr(client)):
+        assert "CRET" not in text
+    assert "API key is invalid" in caplog.text
+
+
+@respx.mock
+def test_an_empty_api_key_fails_locally() -> None:
+    route = respx.post(ENDPOINT).mock(return_value=accepted())
+    client = LogDuckClient(api_key="   ", source="s", throw_on_error=True)
+
+    with pytest.raises(LogDuckError, match="API key is not configured"):
+        client.send("user.signup")
+    assert route.call_count == 0
+
+
+@respx.mock
+def test_a_header_httpx_refuses_is_reported_without_its_value(
+    client: LogDuckClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    route = respx.post(ENDPOINT).mock(
+        side_effect=httpx.LocalProtocolError("Illegal header value b'ld_SECRET'")
+    )
+
+    with caplog.at_level(logging.WARNING, logger="logduck"):
+        assert client.send("user.signup") is None
+
+    assert route.call_count == 1  # not retried
+    assert "ld_SECRET" not in caplog.text
+
+
+def test_the_client_repr_omits_the_api_key() -> None:
+    assert "ld_secret" not in repr(LogDuckClient(api_key="ld_secret", source="s"))
+    assert "ld_secret" not in repr(AsyncLogDuckClient(api_key="ld_secret", source="s"))

@@ -66,8 +66,14 @@ def decide_response(
     attempt: int,
     max_attempts: int,
     max_retry_delay: float,
+    remaining: float | None = None,
 ) -> Decision:
-    """Classify an HTTP response."""
+    """Classify an HTTP response.
+
+    ``remaining`` is what is left of the send's time budget, in seconds, or
+    ``None`` for no budget. A retry whose wait would not end before the budget
+    does is not attempted.
+    """
     if 200 <= status < 300:
         return Succeed()
 
@@ -97,7 +103,11 @@ def decide_response(
     if status == 429:
         retry_after = parse_retry_after(_get_header(headers, "retry-after"))
 
-        if attempt < max_attempts and retry_after <= max_retry_delay:
+        if (
+            attempt < max_attempts
+            and retry_after <= max_retry_delay
+            and _fits(retry_after, remaining)
+        ):
             return Retry(retry_after, f"rate limited, retrying in {retry_after:.0f}s")
 
         # Out of attempts, or the wait is longer than a caller should be
@@ -121,32 +131,45 @@ def decide_response(
             f"event failed: {message}",
         )
 
-    if attempt < max_attempts:
+    if attempt < max_attempts and _fits(TRANSIENT_RETRY_SECONDS, remaining):
         return Retry(
             TRANSIENT_RETRY_SECONDS,
             f"request failed with status {status}, retrying",
         )
 
-    message = f"Request failed with status {status} after {max_attempts} attempts"
+    message = f"Request failed with status {status} after {_attempts(attempt)}"
     if server_message:
         message += f": {server_message}"
     return Fail(
         LogDuckError(message, status=status, body=body, code=code),
-        f"event failed after {max_attempts} attempts",
+        f"event failed after {_attempts(attempt)}",
     )
 
 
 def decide_transport_error(
-    *, exc: Exception, attempt: int, max_attempts: int
+    *, reason: str, attempt: int, max_attempts: int, remaining: float | None = None
 ) -> Decision:
-    """Classify a network failure or timeout — no response ever arrived."""
-    if attempt < max_attempts:
-        return Retry(TRANSIENT_RETRY_SECONDS, f"request failed ({exc}), retrying")
+    """Classify a network failure or timeout — no response ever arrived.
+
+    ``reason`` is the text reported for it, chosen by the caller so that it
+    never echoes a header value.
+    """
+    if attempt < max_attempts and _fits(TRANSIENT_RETRY_SECONDS, remaining):
+        return Retry(TRANSIENT_RETRY_SECONDS, f"request failed ({reason}), retrying")
 
     return Fail(
-        LogDuckError(f"{exc} (after {max_attempts} attempts)"),
-        f"event failed after {max_attempts} attempts: {exc}",
+        LogDuckError(f"{reason} (after {_attempts(attempt)})"),
+        f"event failed after {_attempts(attempt)}: {reason}",
     )
+
+
+def _fits(wait: float, remaining: float | None) -> bool:
+    """A wait fits when it ends before the budget does, leaving the retry some time."""
+    return remaining is None or wait < remaining
+
+
+def _attempts(count: int) -> str:
+    return "1 attempt" if count == 1 else f"{count} attempts"
 
 
 def parse_retry_after(header: str | None) -> float:
