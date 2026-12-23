@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 follows [Semantic Versioning](https://semver.org/).
 
-## [1.1.0] - Unreleased
+## [1.1.0] - 2026-12-23
 
 1.1.0 starts the version line LogDuck launches with. The earlier 1.0.0 and 2.0.0 releases were pre-launch and are being retired from the registry; their history is kept below. 1.0.0 still sends the old `sessionId` wire name.
 

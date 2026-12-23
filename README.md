@@ -80,7 +80,8 @@ A `datetime` without a timezone is refused, in `data` and in `time` alike: the
 server cannot place it. A `time` given as a string must include its offset.
 
 The API key is trimmed of surrounding whitespace. A key that is empty or holds a
-control character, or a `base_url` that is not an absolute http(s) URL, is a
+control character, or a `base_url` that is not an absolute `https` URL (plain
+`http` is accepted only for `localhost`, `127.0.0.1` and `::1`), is a
 configuration error: `validate_configuration()` returns `False`, and every send
 fails at once without a request. The key never appears in a log line or an error.
 
