@@ -983,3 +983,110 @@ def test_an_unusable_base_url_is_a_configuration_error(base_url: str) -> None:
 )
 def test_https_and_local_http_base_urls_are_accepted(base_url: str) -> None:
     assert LogDuckClient(api_key="ld_k", source="s", base_url=base_url).validate_configuration()
+
+
+# -- sizes and inputs the server would refuse ------------------------------
+
+
+@respx.mock
+def test_refuses_a_body_over_64_kib_before_sending() -> None:
+    # data just under its own 56 KiB limit, plus fields of control characters,
+    # each escaped as \u0001 - six bytes apiece. The server answered 413.
+    route = respx.post(ENDPOINT).mock(return_value=accepted())
+    client = LogDuckClient(api_key="ld_k", source="\x01" * 200, throw_on_error=True)
+
+    with pytest.raises(LogDuckError) as excinfo:
+        client.send(
+            "a.b",
+            subject="\x01" * 500,
+            session_id="\x01" * 256,
+            message="\x01" * 500,
+            data={"k": "x" * (56 * 1024 - 8)},
+        )
+
+    assert excinfo.value.status == 413
+    assert excinfo.value.code == "PAYLOAD_TOO_LARGE"
+    assert "the limit is 65536" in excinfo.value.message
+    assert not route.called
+
+
+@pytest.mark.parametrize(
+    ("data", "fits"),
+    [
+        # Python writes 1e+16 (5 bytes); JSON.stringify writes 10000000000000000 (17).
+        ({"v": [1e16] * 9000}, False),
+        # 1e-05 (6 bytes with the comma) against 0.00001 (8): 7,000 is 56,000
+        # bytes to the server, 7,500 is 60,000 - though only 45,000 in Python.
+        ({"v": [1e-5] * 7000}, True),
+        ({"v": [1e-5] * 7500}, False),
+        # 5.0 against 5: 60,000 bytes in Python, 30,000 to the server, which
+        # accepts it, so the SDK must too.
+        ({"v": [5.0] * 15000}, True),
+    ],
+)
+@respx.mock
+def test_measures_data_as_the_server_does(data: dict, fits: bool) -> None:
+    respx.post(ENDPOINT).mock(return_value=accepted())
+    client = LogDuckClient(api_key="ld_k", source="s", throw_on_error=True)
+
+    if fits:
+        assert client.send("a.b", data=data) is not None
+    else:
+        with pytest.raises(LogDuckError, match="over the limit of 57344"):
+            client.send("a.b", data=data)
+
+
+@pytest.mark.parametrize(
+    ("value", "javascript"),
+    [
+        (0.0, "0"), (-0.0, "0"), (5.0, "5"), (0.1, "0.1"), (123.456, "123.456"),
+        (1e16, "10000000000000000"), (1.5e16, "15000000000000000"), (-1e16, "-10000000000000000"),
+        (1e20, "100000000000000000000"), (1e21, "1e+21"), (1.25e30, "1.25e+30"),
+        (1e-5, "0.00001"), (1e-6, "0.000001"), (1e-7, "1e-7"), (1.5e-7, "1.5e-7"),
+        (5e-324, "5e-324"),
+    ],
+)
+def test_numbers_are_measured_as_javascript_writes_them(value: float, javascript: str) -> None:
+    from logduck.client import _js_number
+
+    assert _js_number(value) == javascript
+
+
+@pytest.mark.parametrize("field", ["subject", "session_id", "message", "emoji"])
+@respx.mock
+def test_a_lone_surrogate_is_refused_with_the_field_named(
+    field: str, strict_client: LogDuckClient
+) -> None:
+    # A file name decoded with surrogateescape, for one.
+    route = respx.post(ENDPOINT).mock(return_value=accepted())
+
+    with pytest.raises(LogDuckError) as excinfo:
+        strict_client.send("a.b", **{field: "file-\udcff"})
+
+    assert excinfo.value.status == 400
+    assert excinfo.value.message == (
+        f"{field} contains a lone surrogate (U+DCFF), which is not valid Unicode text"
+    )
+    assert not route.called
+
+
+@respx.mock
+def test_a_lone_surrogate_in_data_is_refused_with_a_clear_message(
+    strict_client: LogDuckClient,
+) -> None:
+    respx.post(ENDPOINT).mock(return_value=accepted())
+
+    with pytest.raises(LogDuckError, match=r"^data contains a lone surrogate \(U\+D800\)"):
+        strict_client.send("a.b", data={"name": "\ud800"})
+
+
+@respx.mock
+def test_a_date_is_refused_as_time(strict_client: LogDuckClient) -> None:
+    # It went out as "2026-12-23", which the server refuses: no time, no zone.
+    route = respx.post(ENDPOINT).mock(return_value=accepted())
+
+    with pytest.raises(LogDuckError, match="time must be an aware datetime") as excinfo:
+        strict_client.send("a.b", time=date(2026, 12, 23))  # type: ignore[arg-type]
+
+    assert excinfo.value.status == 400
+    assert not route.called

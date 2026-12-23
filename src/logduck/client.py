@@ -39,6 +39,10 @@ _LIMITS = {
 #: the other fields beside it.
 MAX_DATA_BYTES = 56 * 1024
 
+#: The most the whole request body may weigh, in bytes; the server answers 413
+#: above it.
+MAX_BODY_BYTES = 64 * 1024
+
 logger = logging.getLogger("logduck")
 
 
@@ -153,6 +157,16 @@ class _RemainingTimeouts(dict[str, float]):
 class _InvalidEvent(ValueError):
     """An event the server would refuse, caught before it is sent."""
 
+    status = 400
+    code: str | None = None
+
+
+class _PayloadTooLarge(_InvalidEvent):
+    """A body over :data:`MAX_BODY_BYTES`, refused as the server's 413 would."""
+
+    status = 413
+    code = "PAYLOAD_TOO_LARGE"
+
 
 def _utf16_len(value: str) -> int:
     """Length as the server counts it: UTF-16 code units, as JavaScript does.
@@ -162,6 +176,76 @@ def _utf16_len(value: str) -> int:
     passed this check would come back a 400.
     """
     return len(value.encode("utf-16-le", "surrogatepass")) // 2
+
+
+def _type_name(value: Any) -> str:
+    return f"a {type(value).__name__}"
+
+
+def _lone_surrogate(name: str, value: str) -> str | None:
+    """A lone UTF-16 surrogate is not Unicode text and has no UTF-8 form.
+
+    It turns up in strings decoded with ``surrogateescape``, such as a file
+    name that is not valid UTF-8, and the request body cannot carry it.
+    """
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        return (
+            f"{name} contains a lone surrogate (U+{ord(value[exc.start]):04X}), "
+            "which is not valid Unicode text"
+        )
+    return None
+
+
+def _js_number(value: float) -> str:
+    """``value`` as JavaScript's ``Number.prototype.toString`` writes it.
+
+    Both pick the shortest digits that round-trip, so only the layout
+    differs: JavaScript writes ``1e16`` as ``10000000000000000`` and ``1e-5``
+    as ``0.00001``, where Python writes ``1e+16`` and ``1e-05``.
+    """
+    if value == 0:
+        return "0"
+    sign = "-" if value < 0 else ""
+    mantissa, _, exponent = repr(abs(value)).partition("e")
+    whole, _, fraction = mantissa.partition(".")
+    digits = whole + fraction
+    # value = 0.<digits> * 10**point
+    point = len(whole) + (int(exponent) if exponent else 0)
+    stripped = digits.lstrip("0")
+    point -= len(digits) - len(stripped)
+    digits = stripped.rstrip("0")
+    k = len(digits)
+
+    if k <= point <= 21:
+        return sign + digits + "0" * (point - k)
+    if 0 < point <= 21:
+        return sign + digits[:point] + "." + digits[point:]
+    if -6 < point <= 0:
+        return sign + "0." + "0" * -point + digits
+    e = point - 1
+    exp = f"e{'+' if e >= 0 else '-'}{abs(e)}"
+    return sign + (digits if k == 1 else digits[0] + "." + digits[1:]) + exp
+
+
+def _js_json_size(encoded: str) -> int:
+    """UTF-8 size of ``encoded`` as the server measures it: ``JSON.stringify`` of the parsed value.
+
+    Numbers are where the two differ. Parsing the JSON back with hooks for its
+    number tokens sees each one as written, and a large float can be three
+    times longer in JavaScript (``1e+16`` against ``10000000000000000``).
+    """
+    delta = 0
+
+    def number(token: str) -> None:
+        nonlocal delta
+        value = float(token)
+        written = _js_number(value) if math.isfinite(value) else "null"
+        delta += len(written) - len(token)
+
+    json.loads(encoded, parse_float=number, parse_int=number)
+    return len(encoded.encode("utf-8")) + delta
 
 
 def _json_default(value: Any) -> Any:
@@ -318,8 +402,21 @@ class _BaseClient:
             return f"emoji exceeds {_LIMITS['emoji']} characters"
         # The server requires a zone, and silently assuming UTC would mislabel
         # every local time - datetime.now() and datetime.utcnow() are both naive.
+        if time is not None and not isinstance(time, (datetime, str)):
+            # A date is the likely mistake: it would go out as "2026-12-23",
+            # which the server refuses for want of a time and a zone.
+            return (
+                f"time must be an aware datetime or an ISO 8601 string with an offset, "
+                f"not {_type_name(time)}"
+            )
         if isinstance(time, datetime) and time.utcoffset() is None:
             return "time has no timezone; use an aware datetime, e.g. datetime.now(timezone.utc)"
+        for name, value in (
+            ("type", type), ("source", self.source), ("subject", subject),
+            ("session_id", session_id), ("message", message), ("time", time), ("emoji", emoji),
+        ):
+            if isinstance(value, str) and (problem := _lone_surrogate(name, value)):
+                return problem
         if data is not None and not isinstance(data, Mapping):
             return "data must be a mapping"
         return None
@@ -361,7 +458,9 @@ class _BaseClient:
         body = _dumps(payload)
         if data is not None:
             encoded = _dumps(dict(data))
-            size = len(encoded.encode("utf-8"))
+            if problem := _lone_surrogate("data", encoded):
+                raise _InvalidEvent(problem)
+            size = _js_json_size(encoded)
             if size > MAX_DATA_BYTES:
                 raise _InvalidEvent(
                     f"data is {size} bytes as JSON, over the limit of {MAX_DATA_BYTES}"
@@ -369,7 +468,12 @@ class _BaseClient:
             # Spliced in rather than serialised twice. `body` always ends in "}".
             body = f'{body[:-1]},"data":{encoded}}}'
 
-        return body.encode("utf-8")
+        raw = body.encode("utf-8")
+        if len(raw) > MAX_BODY_BYTES:
+            raise _PayloadTooLarge(
+                f"Event is {len(raw)} bytes as JSON; the limit is {MAX_BODY_BYTES}"
+            )
+        return raw
 
     def _prepare(
         self,
@@ -388,16 +492,17 @@ class _BaseClient:
         with no JSON form - is caught here and reported like a validation error.
         """
         cause: Exception | None = None
+        status, code = 400, None
         try:
             error = self._validate_event(type, subject, session_id, message, time, data, emoji)
             if error is None:
                 return self._body(type, subject, session_id, message, time, data, emoji)
         except _InvalidEvent as exc:
-            error, cause = str(exc), exc
+            error, cause, status, code = str(exc), exc, exc.status, exc.code
         except Exception as exc:
             error, cause = f"the event could not be serialised as JSON: {exc}", exc
 
-        failure = LogDuckError(error, status=400)
+        failure = LogDuckError(error, status=status, code=code)
         failure.__cause__ = cause
         self._fail(failure, f"validation failed: {error}")
         return None
