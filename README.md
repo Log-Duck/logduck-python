@@ -79,7 +79,12 @@ as two.
 A `datetime` without a timezone is refused, in `data` and in `time` alike: the
 server cannot place it. A `time` given as a string must include its offset.
 
-One client per process is enough. Both clients support the context-manager
+One client per process is enough, the async one included: it works across event
+loops, so a module-level `AsyncLogDuckClient` is fine under `asyncio.run` per
+job, Django's `async_to_sync` or Celery. httpx ties a connection pool to the loop
+that opened it, so the client opens a fresh pool when it is used from a new loop.
+A `http_client` you pass in is used as it is, and belongs to its own loop. Both
+clients support the context-manager
 protocol, which releases the connection pool; call `close()` / `aclose()` if you
 would rather manage it yourself.
 

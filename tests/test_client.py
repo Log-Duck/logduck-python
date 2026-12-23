@@ -895,3 +895,51 @@ def test_the_per_phase_timeouts_shrink_toward_one_deadline() -> None:
     assert timeouts["connect"] < first
     time.sleep(0.3)
     assert timeouts.get("write") == pytest.approx(0.001)  # expired, but never 0
+
+
+# -- event loops -----------------------------------------------------------
+
+
+def test_one_async_client_works_across_event_loops() -> None:
+    # httpx pools are bound to the loop that opened them; asyncio.run per job,
+    # async_to_sync and Celery each start a new loop, and every send after the
+    # first loop used to fail with "Event loop is closed".
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Accept(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers["Content-Length"]))
+            out = b'{"success":true,"eventId":"e","time":"t"}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(out)))
+            self.end_headers()
+            self.wfile.write(out)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Accept)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        client = AsyncLogDuckClient(
+            api_key="ld_k", source="s", throw_on_error=True,
+            base_url=f"http://127.0.0.1:{server.server_port}",
+        )
+        first = asyncio.run(client.send("user.signup"))
+        second = asyncio.run(client.send("user.signup"))
+        asyncio.run(client.aclose())
+    finally:
+        server.shutdown()
+
+    assert first is not None and second is not None
+
+
+async def test_a_closed_async_client_fails_instead_of_reopening() -> None:
+    client = AsyncLogDuckClient(api_key="ld_k", source="s", throw_on_error=True)
+    await client.aclose()
+
+    with pytest.raises(LogDuckError, match="closed"):
+        await client.send("user.signup")

@@ -615,6 +615,12 @@ class AsyncLogDuckClient(_BaseClient):
 
     Exists so an async web handler never has to make a blocking HTTP call just
     to record that something happened.
+
+    One client can serve several event loops in turn - ``asyncio.run`` per
+    job, ``async_to_sync``, a test per loop. httpx ties a connection pool to
+    the loop that opened it, so the client opens a fresh pool whenever it is
+    used from a different loop. A ``http_client`` you pass in is used as it
+    is, on whatever loop it belongs to.
     """
 
     def __init__(
@@ -638,8 +644,26 @@ class AsyncLogDuckClient(_BaseClient):
             timeout=timeout,
             base_url=base_url,
         )
-        self._owns_client = http_client is None
-        self._http = http_client or httpx.AsyncClient(timeout=self.timeout)
+        self._given = http_client
+        self._pool: tuple[asyncio.AbstractEventLoop, httpx.AsyncClient] | None = None
+        self._closed = False
+
+    def _http(self) -> httpx.AsyncClient:
+        """The httpx client for the running loop, opened on first use there.
+
+        The previous loop's pool is dropped rather than closed: closing it
+        needs that loop, which is typically already gone.
+        """
+        if self._given is not None:
+            return self._given
+        if self._closed:
+            raise RuntimeError("Cannot send a request, as the client has been closed.")
+        loop = asyncio.get_running_loop()
+        pool = self._pool
+        if pool is None or pool[0] is not loop:
+            pool = (loop, httpx.AsyncClient(timeout=self.timeout))
+            self._pool = pool
+        return pool[1]
 
     async def send(
         self,
@@ -672,7 +696,7 @@ class AsyncLogDuckClient(_BaseClient):
             limit = budget.next_attempt()
             try:
                 async with asyncio.timeout(limit):
-                    response = await self._http.post(
+                    response = await self._http().post(
                         self._url, content=body, headers=self._headers(key), timeout=limit
                     )
             except (httpx.HTTPError, TimeoutError) as exc:
@@ -700,8 +724,13 @@ class AsyncLogDuckClient(_BaseClient):
 
     async def aclose(self) -> None:
         """Close the connection pool, unless it was passed in."""
-        if self._owns_client:
-            await self._http.aclose()
+        if self._given is not None:
+            return
+        self._closed = True
+        pool, self._pool = self._pool, None
+        # A pool opened on another loop cannot be closed from this one.
+        if pool is not None and pool[0] is asyncio.get_running_loop():
+            await pool[1].aclose()
 
     async def __aenter__(self) -> AsyncLogDuckClient:
         return self
