@@ -2,6 +2,10 @@
 #
 #   git tag v1.1.0 && git push origin v1.1.0
 #
+# A manual run is for a tag push that produced no run, and must name the tag:
+#
+#   gh workflow run publish.yml --ref v1.1.0
+#
 # Uses PyPI trusted publishing: the job proves its identity to PyPI with a
 # short-lived OIDC token issued by GitHub for this repository, workflow and
 # environment. No API token is stored in this repository, so there is nothing
@@ -49,13 +53,16 @@ jobs:
             exit 1
           fi
 
-          # A manual run has no tag to check against.
-          if [[ "${{ github.ref_type }}" == "tag" ]]; then
-            tag="${GITHUB_REF_NAME#v}"
-            if [[ "$tag" != "$v" ]]; then
-              echo "::error::Tag says $tag but __version__ is $v. Bump the source and re-tag."
-              exit 1
-            fi
+          # Every published version must be traceable to a tag, so a manual
+          # run from a branch is refused rather than publishing untagged bytes.
+          if [[ "${{ github.ref_type }}" != "tag" || "$GITHUB_REF_NAME" != v* ]]; then
+            echo "::error::Publish only from a v* tag (got ${{ github.ref_type }} '$GITHUB_REF_NAME'). Run: gh workflow run publish.yml --ref v$v"
+            exit 1
+          fi
+          tag="${GITHUB_REF_NAME#v}"
+          if [[ "$tag" != "$v" ]]; then
+            echo "::error::Tag says $tag but __version__ is $v. Bump the source and re-tag."
+            exit 1
           fi
 
           echo "Publishing version $v"
@@ -90,7 +97,7 @@ jobs:
           pip install twine
           twine check dist/*
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist
           path: dist/
@@ -107,7 +114,7 @@ jobs:
       # Required for trusted publishing. Nothing else in this job needs a token.
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: dist
           path: dist/
