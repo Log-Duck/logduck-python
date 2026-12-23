@@ -54,8 +54,8 @@ logduck = LogDuckClient(
     source="checkout-api",                  # required — which app sent this, max 200 chars
     throw_on_error=False,                   # optional, default False — True raises instead of returning None
     retry_enabled=True,                     # optional, default True  — retry once on 5xx, network errors and 429
-    max_retry_delay=10.0,                   # optional, default 10.0  — never block your caller longer than this
-    timeout=30.0,                           # optional, default 30.0  — httpx timeout per attempt (connect, read, write), seconds
+    max_retry_delay=10.0,                   # optional, default 10.0  — the longest wait for a retry, seconds
+    timeout=30.0,                           # optional, default 30.0  — the limit on one attempt as a whole, seconds
     base_url="https://api.logduck.com",     # optional — override only for a self-hosted deployment
     # http_client=httpx.Client(),           # optional — bring your own; it is not closed for you
 )
@@ -185,6 +185,14 @@ can be as much as 60 seconds. Blocking your caller that long is rarely
 acceptable, so beyond `max_retry_delay` the client gives up immediately and puts
 the remaining wait on `error.retry_after`, letting you queue the event instead of
 losing it.
+
+### How long a send can take
+
+A send never blocks longer than `timeout + max_retry_delay` — 40 seconds by
+default. `timeout` limits each attempt as a whole (connecting, sending, and
+reading the entire response), not each network read. The total is measured from
+the start of `send`; a retry whose wait would not end inside it is not attempted,
+and running out is reported as a timeout, exactly like an attempt that timed out.
 
 ## What the server adds
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import time as _time
 import uuid
 from collections.abc import Mapping, Set
@@ -52,6 +53,78 @@ def _api_key_problem(api_key: str) -> str | None:
     if any(ord(c) < 0x20 or ord(c) == 0x7F for c in api_key):
         return "API key is invalid: it contains a control character"
     return None
+
+
+def _limit(seconds: float | None) -> float | None:
+    """A usable time limit, or ``None`` for none (absent, non-positive or infinite)."""
+    if seconds is None or not math.isfinite(seconds) or seconds <= 0:
+        return None
+    return float(seconds)
+
+
+class _Budget:
+    """The time limits of one send.
+
+    Each attempt gets ``timeout``, and the whole send - attempts, retry waits
+    and all - gets ``timeout + max_retry_delay``, measured from the start, so a
+    send never blocks its caller for longer than that. A retry whose wait would
+    not end inside the budget is not attempted.
+    """
+
+    def __init__(self, timeout: float | None, max_retry_delay: float) -> None:
+        self._attempt = _limit(timeout)
+        self._deadline = (
+            None
+            if self._attempt is None
+            else _time.monotonic() + self._attempt + max(max_retry_delay, 0.0)
+        )
+
+    def remaining(self) -> float | None:
+        """Seconds left in the budget, or ``None`` when there is no limit."""
+        return None if self._deadline is None else self._deadline - _time.monotonic()
+
+    def next_attempt(self) -> float | None:
+        """The limit for the attempt about to start: ``timeout``, or less if less is left."""
+        remaining = self.remaining()
+        if remaining is None or self._attempt is None:
+            return self._attempt
+        return max(min(self._attempt, remaining), 0.0)
+
+
+#: The smallest socket timeout handed to httpcore. Zero would make the socket
+#: non-blocking rather than time out.
+_MIN_PHASE_TIMEOUT = 0.001
+
+
+class _RemainingTimeouts(dict[str, float]):
+    """httpx's per-request timeouts, recomputed against one deadline.
+
+    httpx applies its timeout to each phase - connect, write, each read - so a
+    response that trickles in can take any length of time while no single read
+    waits long. httpcore looks the value up as each phase starts, so returning
+    what is left of the deadline bounds the attempt as a whole; the body is
+    also checked against the deadline between chunks.
+    """
+
+    _PHASES = ("connect", "read", "write", "pool")
+
+    def __init__(self, deadline: float) -> None:
+        super().__init__({phase: self._left(deadline) for phase in self._PHASES})
+        self._deadline = deadline
+
+    @staticmethod
+    def _left(deadline: float) -> float:
+        return max(deadline - _time.monotonic(), _MIN_PHASE_TIMEOUT)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if key in self._PHASES:
+            return self._left(self._deadline)
+        return super().get(key, default)
+
+    def __getitem__(self, key: str) -> float:
+        if key in self._PHASES:
+            return self._left(self._deadline)
+        return super().__getitem__(key)
 
 
 class _InvalidEvent(ValueError):
@@ -344,19 +417,26 @@ class _BaseClient:
             return None
         return EventResponse.from_payload(payload)
 
-    def _decide(self, response: httpx.Response, attempt: int) -> Decision:
+    def _decide(
+        self,
+        status: int,
+        headers: Mapping[str, str],
+        text: str,
+        attempt: int,
+        remaining: float | None,
+    ) -> Decision:
         return decide_response(
-            status=response.status_code,
-            headers=response.headers,
-            body=response.text,
+            status=status,
+            headers=headers,
+            body=text,
             attempt=attempt,
             max_attempts=self._max_attempts,
             max_retry_delay=self.max_retry_delay,
+            remaining=remaining,
         )
 
-    @staticmethod
     def _transport_failure(
-        exc: httpx.HTTPError, attempt: int, max_attempts: int
+        self, exc: Exception, attempt: int, remaining: float | None
     ) -> Decision:
         """A request that got no response.
 
@@ -370,8 +450,14 @@ class _BaseClient:
                 LogDuckError("Request could not be encoded (an invalid header or URL)"),
                 "event failed: the request could not be encoded (an invalid header or URL)",
             )
-        reason = "Request timed out" if isinstance(exc, httpx.TimeoutException) else str(exc)
-        return decide_transport_error(reason=reason, attempt=attempt, max_attempts=max_attempts)
+        # The budget running out is reported exactly like an attempt timing out.
+        timed_out = isinstance(exc, (httpx.TimeoutException, TimeoutError))
+        return decide_transport_error(
+            reason="Request timed out" if timed_out else str(exc),
+            attempt=attempt,
+            max_attempts=self._max_attempts,
+            remaining=remaining,
+        )
 
     @staticmethod
     def _unexpected(exc: Exception) -> Decision:
@@ -446,6 +532,10 @@ class LogDuckClient(_BaseClient):
 
         Returns the created event, or ``None`` when the send failed and
         ``throw_on_error`` is off (the default).
+
+        Never blocks longer than ``timeout + max_retry_delay`` (40 s by
+        default): ``timeout`` limits each attempt as a whole, and a retry that
+        would not end inside that total is not attempted.
         """
         body = self._prepare(type, subject, session_id, message, time, data, emoji)
         if body is None:
@@ -454,20 +544,19 @@ class LogDuckClient(_BaseClient):
         # One key for the whole call, reused across retries: that is what makes
         # a retry safe, since the server deduplicates on it.
         key = _idempotency_key()
+        budget = _Budget(self.timeout, self.max_retry_delay)
 
         for attempt in range(1, self._max_attempts + 1):
             try:
-                response = self._http.post(
-                    self._url, content=body, headers=self._headers(key), timeout=self.timeout
-                )
+                status, headers, text = self._attempt(body, key, budget.next_attempt())
             except httpx.HTTPError as exc:
-                decision = self._transport_failure(exc, attempt, self._max_attempts)
+                decision = self._transport_failure(exc, attempt, budget.remaining())
             except Exception as exc:
                 decision = self._unexpected(exc)
             else:
-                decision = self._decide(response, attempt)
+                decision = self._decide(status, headers, text, attempt, budget.remaining())
                 if isinstance(decision, Succeed):
-                    return self._parse(response.text, response.status_code)
+                    return self._parse(text, status)
 
             if isinstance(decision, Retry):
                 logger.warning("LogDuck %s", decision.reason)
@@ -479,6 +568,30 @@ class LogDuckClient(_BaseClient):
             return None
 
         return None  # pragma: no cover - the loop always returns
+
+    def _attempt(
+        self, body: bytes, key: str, limit: float | None
+    ) -> tuple[int, httpx.Headers, str]:
+        """One request, bounded as a whole - connect, headers and body - by ``limit``."""
+        request = self._http.build_request(
+            "POST", self._url, content=body, headers=self._headers(key), timeout=limit
+        )
+        deadline = None if limit is None else _time.monotonic() + limit
+        if deadline is not None:
+            request.extensions["timeout"] = _RemainingTimeouts(deadline)
+
+        response = self._http.send(request, stream=True)
+        try:
+            content = bytearray()
+            for chunk in response.iter_bytes():
+                content += chunk
+                if deadline is not None and _time.monotonic() > deadline:
+                    raise httpx.ReadTimeout("Request timed out", request=request)
+        finally:
+            response.close()
+
+        text = bytes(content).decode(response.charset_encoding or "utf-8", errors="replace")
+        return response.status_code, response.headers, text
 
     def close(self) -> None:
         """Close the connection pool, unless it was passed in."""
@@ -550,20 +663,27 @@ class AsyncLogDuckClient(_BaseClient):
             return None
 
         key = _idempotency_key()
+        budget = _Budget(self.timeout, self.max_retry_delay)
 
         for attempt in range(1, self._max_attempts + 1):
             # CancelledError is a BaseException, so neither handler below
-            # catches it and a cancelled send stays cancelled.
+            # catches it and a cancelled send stays cancelled. The TimeoutError
+            # is asyncio.timeout()'s own, raised only when the limit expires.
+            limit = budget.next_attempt()
             try:
-                response = await self._http.post(
-                    self._url, content=body, headers=self._headers(key), timeout=self.timeout
-                )
-            except httpx.HTTPError as exc:
-                decision = self._transport_failure(exc, attempt, self._max_attempts)
+                async with asyncio.timeout(limit):
+                    response = await self._http.post(
+                        self._url, content=body, headers=self._headers(key), timeout=limit
+                    )
+            except (httpx.HTTPError, TimeoutError) as exc:
+                decision = self._transport_failure(exc, attempt, budget.remaining())
             except Exception as exc:
                 decision = self._unexpected(exc)
             else:
-                decision = self._decide(response, attempt)
+                decision = self._decide(
+                    response.status_code, response.headers, response.text, attempt,
+                    budget.remaining(),
+                )
                 if isinstance(decision, Succeed):
                     return self._parse(response.text, response.status_code)
 

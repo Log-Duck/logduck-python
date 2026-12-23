@@ -789,3 +789,109 @@ def test_a_header_httpx_refuses_is_reported_without_its_value(
 def test_the_client_repr_omits_the_api_key() -> None:
     assert "ld_secret" not in repr(LogDuckClient(api_key="ld_secret", source="s"))
     assert "ld_secret" not in repr(AsyncLogDuckClient(api_key="ld_secret", source="s"))
+
+
+# -- time limits -----------------------------------------------------------
+
+
+class _TrickleStream(httpx.SyncByteStream, httpx.AsyncByteStream):
+    """A body that arrives one byte at a time: no single read ever waits long."""
+
+    def __init__(self, chunks: int = 40, gap: float = 0.1) -> None:
+        self._chunks, self._gap = chunks, gap
+
+    def __iter__(self):  # type: ignore[no-untyped-def]
+        import time
+
+        for _ in range(self._chunks):
+            time.sleep(self._gap)
+            yield b" "
+
+    async def __aiter__(self):  # type: ignore[no-untyped-def]
+        for _ in range(self._chunks):
+            await asyncio.sleep(self._gap)
+            yield b" "
+
+
+def trickling() -> httpx.Response:
+    return httpx.Response(200, stream=_TrickleStream())
+
+
+@respx.mock
+def test_the_timeout_bounds_the_whole_attempt_not_each_read() -> None:
+    import time
+
+    route = respx.post(ENDPOINT).mock(side_effect=lambda request: trickling())
+    client = LogDuckClient(
+        api_key="ld_k", source="s", throw_on_error=True, timeout=0.5, max_retry_delay=0
+    )
+
+    started = time.monotonic()
+    with pytest.raises(LogDuckError) as excinfo:
+        client.send("user.signup")
+
+    # 40 bytes 0.1s apart would take 4s. The budget is timeout + max_retry_delay
+    # = 0.5s, which leaves no room for the 1s retry.
+    assert time.monotonic() - started < 1.5
+    assert excinfo.value.message == "Request timed out (after 1 attempt)"
+    assert excinfo.value.status is None
+    assert route.call_count == 1
+
+
+@respx.mock
+async def test_async_timeout_bounds_the_whole_attempt_not_each_read() -> None:
+    import time
+
+    respx.post(ENDPOINT).mock(side_effect=lambda request: trickling())
+    client = AsyncLogDuckClient(
+        api_key="ld_k", source="s", throw_on_error=True, timeout=0.5, max_retry_delay=0
+    )
+
+    started = time.monotonic()
+    with pytest.raises(LogDuckError, match=r"^Request timed out \(after 1 attempt\)$"):
+        await client.send("user.signup")
+    assert time.monotonic() - started < 1.5
+
+
+@respx.mock
+def test_a_retry_that_would_overrun_the_budget_is_not_attempted() -> None:
+    import time
+
+    def slow_503(request: httpx.Request) -> httpx.Response:
+        time.sleep(0.6)
+        return httpx.Response(503, text="boom")
+
+    # Budget 1s + 0s: 0.6s spent, so the 1s retry wait does not fit.
+    route = respx.post(ENDPOINT).mock(side_effect=slow_503)
+    client = LogDuckClient(
+        api_key="ld_k", source="s", throw_on_error=True, timeout=1.0, max_retry_delay=0
+    )
+
+    with pytest.raises(LogDuckError, match="after 1 attempt"):
+        client.send("user.signup")
+    assert route.call_count == 1
+
+
+@respx.mock
+def test_a_retry_inside_the_budget_is_attempted() -> None:
+    route = respx.post(ENDPOINT).mock(side_effect=[httpx.Response(503), accepted()])
+    client = LogDuckClient(api_key="ld_k", source="s", timeout=1.0, max_retry_delay=1.0)
+
+    assert client.send("user.signup") is not None
+    assert route.call_count == 2
+
+
+def test_the_per_phase_timeouts_shrink_toward_one_deadline() -> None:
+    import time
+
+    from logduck.client import _RemainingTimeouts
+
+    timeouts = _RemainingTimeouts(time.monotonic() + 0.3)
+    first = timeouts.get("read")
+    time.sleep(0.1)
+
+    assert first <= 0.3
+    assert timeouts.get("read") < first
+    assert timeouts["connect"] < first
+    time.sleep(0.3)
+    assert timeouts.get("write") == pytest.approx(0.001)  # expired, but never 0
