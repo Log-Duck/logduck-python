@@ -943,3 +943,43 @@ async def test_a_closed_async_client_fails_instead_of_reopening() -> None:
 
     with pytest.raises(LogDuckError, match="closed"):
         await client.send("user.signup")
+
+
+# -- base_url --------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "api.logduck.com",
+        "ftp://api.logduck.com",
+        "https://",
+        "http://api.logduck.com",
+        "http://example.com:8080",
+        "https://api.logduck.com:notaport",
+    ],
+)
+@respx.mock
+def test_an_unusable_base_url_is_a_configuration_error(base_url: str) -> None:
+    route = respx.route().mock(return_value=accepted())
+    client = LogDuckClient(api_key="ld_k", source="s", base_url=base_url, throw_on_error=True)
+
+    assert client.validate_configuration() is False
+    with pytest.raises(LogDuckError, match="base_url") as excinfo:
+        client.send("user.signup")
+    assert excinfo.value.status == 400
+    assert route.call_count == 0  # refused locally, never retried
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "https://api.logduck.com",
+        "https://self-hosted.example.com/logduck/",
+        "http://localhost:5001",
+        "http://127.0.0.1:8080",
+        "http://[::1]:8080",
+    ],
+)
+def test_https_and_local_http_base_urls_are_accepted(base_url: str) -> None:
+    assert LogDuckClient(api_key="ld_k", source="s", base_url=base_url).validate_configuration()

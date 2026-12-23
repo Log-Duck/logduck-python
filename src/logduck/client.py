@@ -13,6 +13,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from enum import Enum
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -52,6 +53,28 @@ def _api_key_problem(api_key: str) -> str | None:
         return "API key is not configured"
     if any(ord(c) < 0x20 or ord(c) == 0x7F for c in api_key):
         return "API key is invalid: it contains a control character"
+    return None
+
+
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def _base_url_problem(base_url: str) -> str | None:
+    """Why ``base_url`` cannot be used, or ``None``.
+
+    It must be an absolute http(s) URL with a host. Plain http would send the
+    API key in the clear, so it is allowed only for this machine.
+    """
+    try:
+        parts = urlsplit(base_url)
+        host = parts.hostname
+        _ = parts.port  # raises ValueError for a malformed port
+    except ValueError:
+        return "base_url is not a valid URL"
+    if parts.scheme not in ("http", "https") or not host:
+        return "base_url must be an absolute http(s) URL, e.g. https://api.logduck.com"
+    if parts.scheme == "http" and host not in _LOOPBACK_HOSTS:
+        return "base_url must use https; plain http is allowed only for localhost"
     return None
 
 
@@ -218,6 +241,9 @@ class _BaseClient:
             logger.warning("LogDuck %s - all requests will fail", key_problem)
         if not self.source:
             logger.warning("LogDuck source is not configured - all requests will fail")
+        url_problem = _base_url_problem(self.base_url)
+        if url_problem:
+            logger.warning("LogDuck %s - all requests will fail", url_problem)
 
     def __repr__(self) -> str:
         # Deliberately without the API key.
@@ -250,6 +276,11 @@ class _BaseClient:
             )
             valid = False
 
+        url_problem = _base_url_problem(self.base_url)
+        if url_problem:
+            logger.warning("LogDuck validation failed: %s", url_problem)
+            valid = False
+
         return valid
 
     # -- request construction ---------------------------------------------
@@ -264,9 +295,11 @@ class _BaseClient:
         data: Mapping[str, Any] | None,
         emoji: str | None,
     ) -> str | None:
-        key_problem = _api_key_problem(self.api_key)
-        if key_problem:
-            return key_problem
+        configuration_problem = _api_key_problem(self.api_key) or _base_url_problem(
+            self.base_url
+        )
+        if configuration_problem:
+            return configuration_problem
         if not type or not type.strip():
             return "type is required"
         if _utf16_len(type) > _LIMITS["type"]:
