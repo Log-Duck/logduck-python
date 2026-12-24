@@ -1,10 +1,10 @@
 # Publishes the package to PyPI.
 #
-#   git tag v1.1.0 && git push origin v1.1.0
+#   git tag vX.Y.Z && git push origin vX.Y.Z
 #
 # A manual run is for a tag push that produced no run, and must name the tag:
 #
-#   gh workflow run publish.yml --ref v1.1.0
+#   gh workflow run publish.yml --ref vX.Y.Z
 #
 # Uses PyPI trusted publishing: the job proves its identity to PyPI with a
 # short-lived OIDC token issued by GitHub for this repository, workflow and

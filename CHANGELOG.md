@@ -4,9 +4,9 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 follows [Semantic Versioning](https://semver.org/).
 
-## [1.1.0] - 2026-12-23
+## [0.1.0] - 2026-12-23
 
-1.1.0 starts the version line LogDuck launches with. The earlier 1.0.0 and 2.0.0 releases were pre-launch and are being retired from the registry; their history is kept below. 1.0.0 still sends the old `sessionId` wire name.
+The first beta. Until 1.1.0, a new minor version may contain breaking changes; this file lists them. The higher-numbered releases below came before it. They were pre-launch and are being retired from the registry, and their numbers can't be reused. 1.0.0 still sends the old `sessionId` wire name.
 
 ### Changed
 
@@ -55,7 +55,7 @@ follows [Semantic Versioning](https://semver.org/).
 - A success response whose body is not a JSON object is a failure, not an
   `AttributeError`.
 
-## [2.0.0] - 2026-08-04
+## 2.0.0 - 2026-08-04
 
 ### Changed
 
@@ -66,11 +66,9 @@ follows [Semantic Versioning](https://semver.org/).
 
 - `message`, the push notification body.
 
-## [1.0.0] - 2026-08-02
+## 1.0.0 - 2026-08-02
 
 - First release: sync and async clients, idempotency keys reused across one
   retry, and `Retry-After` handling for 429.
 
-[1.1.0]: https://github.com/Log-Duck/logduck-python/releases/tag/v1.1.0
-[2.0.0]: https://github.com/Log-Duck/logduck-python/compare/v1.0.0...v2.0.0
-[1.0.0]: https://github.com/Log-Duck/logduck-python/releases/tag/v1.0.0
+[0.1.0]: https://github.com/Log-Duck/logduck-python/releases/tag/v0.1.0

@@ -5,6 +5,9 @@ app and get notified about the ones that matter.
 
 Python 3.11+ (tested on CPython 3.11–3.15). Sync and async clients, both built on `httpx`.
 
+> **Beta.** The API may still change: until 1.1.0, a new minor version may contain
+> breaking changes. The [changelog](https://github.com/Log-Duck/logduck-python/blob/main/CHANGELOG.md) lists them.
+
 ```bash
 pip install logduck
 ```
@@ -274,7 +277,7 @@ ruff check .
 
 Releases are published by CI to PyPI via trusted publishing — no API token is
 stored anywhere. Bump `__version__` in `src/logduck/__init__.py`, commit, then
-tag: `git tag v1.1.0 && git push origin v1.1.0`. The workflow refuses the release
+tag: `git tag vX.Y.Z && git push origin vX.Y.Z`. The workflow refuses the release
 if the tag and `__version__` disagree.
 
 ## License
