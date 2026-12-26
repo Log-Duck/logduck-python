@@ -21,7 +21,7 @@ import httpx
 
 from ._policy import Decision, Fail, Retry, Succeed, decide_response, decide_transport_error
 from .errors import LogDuckError
-from .models import EventResponse
+from .models import LogDuckResponse
 
 __all__ = ["LogDuckClient", "AsyncLogDuckClient"]
 
@@ -619,7 +619,7 @@ class _BaseClient:
             raise error
         logger.warning("LogDuck %s", warning, exc_info=error)
 
-    def _parse(self, body: str, status: int) -> EventResponse | None:
+    def _parse(self, body: str, status: int) -> LogDuckResponse | None:
         try:
             payload = json.loads(body)
         except (ValueError, RecursionError) as exc:
@@ -636,7 +636,11 @@ class _BaseClient:
                 "event failed: could not parse response",
             )
             return None
-        return EventResponse.from_payload(payload)
+        return LogDuckResponse(
+            success=bool(payload.get("success", False)),
+            event_id=str(payload.get("eventId", "")),
+            time=str(payload.get("time", "")),
+        )
 
     def _decide(
         self,
@@ -757,7 +761,7 @@ class LogDuckClient(_BaseClient):
         user_city: str | None = None,
         user_latitude: float | Decimal | None = None,
         user_longitude: float | Decimal | None = None,
-    ) -> EventResponse | None:
+    ) -> LogDuckResponse | None:
         """Send one event.
 
         Returns the created event, or ``None`` when the send failed and
@@ -923,7 +927,7 @@ class AsyncLogDuckClient(_BaseClient):
         user_city: str | None = None,
         user_latitude: float | Decimal | None = None,
         user_longitude: float | Decimal | None = None,
-    ) -> EventResponse | None:
+    ) -> LogDuckResponse | None:
         """Send one event. See :meth:`LogDuckClient.send`.
 
         Cancelling the task cancels the send: :class:`asyncio.CancelledError`

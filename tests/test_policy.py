@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime, timedelta
 
+import httpx
 import pytest
 
 from logduck._policy import (
@@ -24,7 +25,7 @@ from logduck._policy import (
 def decide(status: int, *, attempt: int = 1, headers: dict | None = None, cap: float = 10.0):
     return decide_response(
         status=status,
-        headers=headers or {},
+        headers=httpx.Headers(headers or {}),
         body="",
         attempt=attempt,
         max_attempts=2,
@@ -119,7 +120,7 @@ def error_body(code: str, message: str = "", **details: object) -> str:
 def decide_body(status: int, body: str, *, headers: dict | None = None, attempt: int = 1):
     return decide_response(
         status=status,
-        headers=headers or {},
+        headers=httpx.Headers(headers or {}),
         body=body,
         attempt=attempt,
         max_attempts=2,
@@ -229,8 +230,8 @@ def test_a_redirect_is_not_retried_and_names_the_target(status: int) -> None:
 def test_a_retry_that_does_not_fit_the_budget_is_not_attempted() -> None:
     def with_remaining(status: int, remaining: float, headers: dict | None = None):
         return decide_response(
-            status=status, headers=headers or {}, body="", attempt=1, max_attempts=2,
-            max_retry_delay=10.0, remaining=remaining,
+            status=status, headers=httpx.Headers(headers or {}), body="",
+            attempt=1, max_attempts=2, max_retry_delay=10.0, remaining=remaining,
         )
 
     assert isinstance(with_remaining(503, 1.5), Retry)

@@ -70,6 +70,8 @@ def decide_response(
 ) -> Decision:
     """Classify an HTTP response.
 
+    ``headers`` looks names up whatever their case, as httpx's does.
+
     ``remaining`` is what is left of the send's time budget, in seconds, or
     ``None`` for no budget. A retry whose wait would not end before the budget
     does is not attempted.
@@ -92,7 +94,7 @@ def decide_response(
                 message,
                 status=status,
                 body=body,
-                retry_after=_retry_after_seconds(_get_header(headers, "retry-after")),
+                retry_after=_retry_after_seconds(headers.get("retry-after")),
                 code=code,
             ),
             f"event dropped: {message}",
@@ -101,7 +103,7 @@ def decide_response(
     # 429 is the one 4xx worth retrying: the server tells us when its window
     # resets, and the unchanged Idempotency-Key makes the retry safe.
     if status == 429:
-        retry_after = parse_retry_after(_get_header(headers, "retry-after"))
+        retry_after = parse_retry_after(headers.get("retry-after"))
 
         if (
             attempt < max_attempts
@@ -126,7 +128,7 @@ def decide_response(
     # A redirect is never followed: the POST would have to be replayed against
     # a URL nobody configured. It is a wrong base_url, and retrying meets it again.
     if status < 400:
-        location = _get_header(headers, "location")
+        location = headers.get("location")
         message = f"Request was redirected with status {status}"
         if location:
             message += f" to {location}"
@@ -214,22 +216,11 @@ def _retry_after_seconds(header: str | None) -> float | None:
     except (TypeError, ValueError):
         return None
 
-    if when is None:
-        return None
-
     # An HTTP-date without a timezone is UTC by definition.
     if when.tzinfo is None:
         when = when.replace(tzinfo=UTC)
 
     return max(0.0, (when - datetime.now(UTC)).total_seconds())
-
-
-def _get_header(headers: Mapping[str, str], name: str) -> str | None:
-    """Case-insensitive lookup, since a plain dict is allowed here in tests."""
-    for key, value in headers.items():
-        if key.lower() == name:
-            return value
-    return None
 
 
 def _error_info(body: str) -> tuple[str | None, str | None, Mapping[str, Any]]:
