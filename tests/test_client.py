@@ -286,7 +286,6 @@ def test_sends_compact_utf8_json(client: LogDuckClient) -> None:
         {"ratio": float("nan")},
         {"total": Decimal("Infinity")},
         {uuid.uuid4(): "key that is not a string"},
-        {"lone": "\ud800"},
     ],
 )
 @respx.mock
@@ -1054,32 +1053,24 @@ def test_numbers_are_measured_as_javascript_writes_them(value: float, javascript
     assert _js_number(value) == javascript
 
 
-@pytest.mark.parametrize("field", ["subject", "session_id", "message", "emoji"])
 @respx.mock
-def test_a_lone_surrogate_is_refused_with_the_field_named(
-    field: str, strict_client: LogDuckClient
-) -> None:
-    # A file name decoded with surrogateescape, for one.
-    route = respx.post(ENDPOINT).mock(return_value=accepted())
-
-    with pytest.raises(LogDuckError) as excinfo:
-        strict_client.send("a.b", **{field: "file-\udcff"})
-
-    assert excinfo.value.status == 400
-    assert excinfo.value.message == (
-        f"{field} contains a lone surrogate (U+DCFF), which is not valid Unicode text"
-    )
-    assert not route.called
-
-
-@respx.mock
-def test_a_lone_surrogate_in_data_is_refused_with_a_clear_message(
+def test_half_a_surrogate_pair_is_replaced_and_the_event_sent(
     strict_client: LogDuckClient,
 ) -> None:
-    respx.post(ENDPOINT).mock(return_value=accepted())
+    # Text cut in the middle of an emoji, or a file name decoded with surrogateescape.
+    route = respx.post(ENDPOINT).mock(return_value=accepted())
 
-    with pytest.raises(LogDuckError, match=r"^data contains a lone surrogate \(U\+D800\)"):
-        strict_client.send("a.b", data={"name": "\ud800"})
+    strict_client.send(
+        "a.b",
+        subject="file-\udcff",
+        message="cut \ud83d",
+        data={"n\ud83d": ["\ud83d", "\ud83e\udd86"]},
+    )
+
+    body = json.loads(route.calls.last.request.content.decode("utf-8"))
+    assert body["subject"] == "file-\ufffd"
+    assert body["message"] == "cut \ufffd"
+    assert body["data"] == {"n\ufffd": ["\ufffd", "\U0001f986"]}
 
 
 @respx.mock

@@ -87,6 +87,10 @@ An event whose `data` holds anything else, `NaN` or an infinity is refused befor
 it is sent. Send an integer above 2^53 as a string: the server reads JSON numbers
 as doubles and would round it.
 
+The server answers 400 to an empty field name in `data`, one that starts and ends
+with two underscores, more than 20 levels, and field names of over 1,300 bytes
+together.
+
 `subject`, `session_id` and `user_id` may also be an `int` or a `UUID`, which is
 sent as text.
 

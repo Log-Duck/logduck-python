@@ -207,22 +207,6 @@ def _id_text(value: Any) -> Any:
     return value
 
 
-def _lone_surrogate(name: str, value: str) -> str | None:
-    """A lone UTF-16 surrogate is not Unicode text and has no UTF-8 form.
-
-    It turns up in strings decoded with ``surrogateescape``, such as a file
-    name that is not valid UTF-8, and the request body cannot carry it.
-    """
-    try:
-        value.encode("utf-8")
-    except UnicodeEncodeError as exc:
-        return (
-            f"{name} contains a lone surrogate (U+{ord(value[exc.start]):04X}), "
-            "which is not valid Unicode text"
-        )
-    return None
-
-
 @dataclass(frozen=True)
 class _Event:
     """The arguments of one ``send``, as the caller passed them."""
@@ -368,13 +352,17 @@ def _json_default(value: Any) -> Any:
 def _dumps(value: Any) -> str:
     # Compact, and UTF-8 rather than \u escapes: that is the form the server
     # measures data in, and escapes would triple the size of non-Latin text.
-    return json.dumps(
+    text = json.dumps(
         value,
         ensure_ascii=False,
         separators=(",", ":"),
         allow_nan=False,
         default=_json_default,
     )
+    # Half a surrogate pair, from text cut in the middle of an emoji or a file
+    # name that is not UTF-8, has no UTF-8 form. It becomes U+FFFD, as the
+    # server would make it, rather than cost the event.
+    return text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
 
 
 class _BaseClient:
@@ -528,15 +516,6 @@ class _BaseClient:
             )
         if isinstance(time, datetime) and time.utcoffset() is None:
             return "time has no timezone; use an aware datetime, e.g. datetime.now(timezone.utc)"
-        for name, value in (
-            ("type", type), ("source", self.source), ("subject", event.subject),
-            ("session_id", event.session_id), ("message", event.message), ("time", time),
-            ("emoji", event.emoji), ("user_id", self._user_id_for(event)),
-            ("user_ip", event.user_ip), ("user_region", event.user_region),
-            ("user_city", event.user_city),
-        ):
-            if isinstance(value, str) and (problem := _lone_surrogate(name, value)):
-                return problem
         if data is not None and not isinstance(data, Mapping):
             return "data must be a mapping"
         return None
@@ -580,8 +559,6 @@ class _BaseClient:
         body = _dumps(payload)
         if data is not None:
             encoded = _dumps(dict(data))
-            if problem := _lone_surrogate("data", encoded):
-                raise _InvalidEvent(problem)
             size = _js_json_size(encoded)
             if size > MAX_DATA_BYTES:
                 raise _InvalidEvent(
