@@ -10,16 +10,16 @@
 
 from .client import AsyncLogDuckClient, LogDuckClient
 from .errors import LogDuckError
-from .models import EventResponse
+from .models import LogDuckResponse
 
 #: Single source of truth for the version — pyproject.toml reads it from here,
 #: and the release workflow checks the git tag against it.
-__version__ = "2.0.0"
+__version__ = "0.1.0"
 
 __all__ = [
     "AsyncLogDuckClient",
-    "EventResponse",
     "LogDuckClient",
     "LogDuckError",
+    "LogDuckResponse",
     "__version__",
 ]

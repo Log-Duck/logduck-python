@@ -8,11 +8,13 @@ makes the rules testable without any HTTP at all.
 
 from __future__ import annotations
 
+import json
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from typing import Optional, Union
+from typing import Any
 
 from .errors import LogDuckError
 
@@ -26,6 +28,10 @@ TRANSIENT_RETRY_SECONDS = 1.0
 #: maximum rather than retrying immediately and adding load to a server that
 #: just asked us to back off.
 RETRY_AFTER_FALLBACK_SECONDS = 60.0
+
+#: The 429 code for the project's monthly event cap, as opposed to the
+#: per-minute rate limit (``RATE_LIMIT_ERROR``).
+EVENT_CAP_EXCEEDED = "EVENT_CAP_EXCEEDED"
 
 
 @dataclass(frozen=True)
@@ -49,7 +55,7 @@ class Succeed:
     """The response is a 2xx; the caller parses the body."""
 
 
-Decision = Union[Retry, Fail, Succeed]
+Decision = Retry | Fail | Succeed
 
 
 def decide_response(
@@ -60,17 +66,50 @@ def decide_response(
     attempt: int,
     max_attempts: int,
     max_retry_delay: float,
+    remaining: float | None = None,
 ) -> Decision:
-    """Classify an HTTP response."""
+    """Classify an HTTP response.
+
+    ``headers`` looks names up whatever their case, as httpx's does.
+
+    ``remaining`` is what is left of the send's time budget, in seconds, or
+    ``None`` for no budget. A retry whose wait would not end before the budget
+    does is not attempted.
+    """
     if 200 <= status < 300:
         return Succeed()
+
+    code, server_message, details = _error_info(body)
+
+    if status == 429 and code == EVENT_CAP_EXCEEDED:
+        # The project's monthly cap. Nothing clears it before the billing cycle
+        # resets, so retrying - now or after a minute - only spends requests on
+        # the same refusal. Retry-After, when present, is the time to the reset.
+        resets_at = details.get("resetsAt")
+        message = "Monthly event cap reached for this project"
+        if isinstance(resets_at, str) and resets_at:
+            message += f"; resets at {resets_at}"
+        return Fail(
+            LogDuckError(
+                message,
+                status=status,
+                body=body,
+                retry_after=_retry_after_seconds(headers.get("retry-after")),
+                code=code,
+            ),
+            f"event dropped: {message}",
+        )
 
     # 429 is the one 4xx worth retrying: the server tells us when its window
     # resets, and the unchanged Idempotency-Key makes the retry safe.
     if status == 429:
-        retry_after = parse_retry_after(_get_header(headers, "retry-after"))
+        retry_after = parse_retry_after(headers.get("retry-after"))
 
-        if attempt < max_attempts and retry_after <= max_retry_delay:
+        if (
+            attempt < max_attempts
+            and retry_after <= max_retry_delay
+            and _fits(retry_after, remaining)
+        ):
             return Retry(retry_after, f"rate limited, retrying in {retry_after:.0f}s")
 
         # Out of attempts, or the wait is longer than a caller should be
@@ -81,88 +120,142 @@ def decide_response(
                 status=status,
                 body=body,
                 retry_after=retry_after,
+                code=code,
             ),
             f"event dropped: rate limit exceeded, retry after {retry_after:.0f}s",
         )
 
-    # Any other 4xx is our fault and will fail identically next time.
-    if 400 <= status < 500:
-        message = _client_error_message(status)
+    # A redirect is never followed: the POST would have to be replayed against
+    # a URL nobody configured. It is a wrong base_url, and retrying meets it again.
+    if status < 400:
+        location = headers.get("location")
+        message = f"Request was redirected with status {status}"
+        if location:
+            message += f" to {location}"
+        message += "; check base_url"
         return Fail(
-            LogDuckError(message, status=status, body=body),
+            LogDuckError(message, status=status, body=body, code=code),
             f"event failed: {message}",
         )
 
-    if attempt < max_attempts:
+    # Any other 4xx is our fault and will fail identically next time.
+    if 400 <= status < 500:
+        message = server_message or _client_error_message(status)
+        return Fail(
+            LogDuckError(message, status=status, body=body, code=code),
+            f"event failed: {message}",
+        )
+
+    if attempt < max_attempts and _fits(TRANSIENT_RETRY_SECONDS, remaining):
         return Retry(
             TRANSIENT_RETRY_SECONDS,
             f"request failed with status {status}, retrying",
         )
 
+    message = f"Request failed with status {status} after {_attempts(attempt)}"
+    if server_message:
+        message += f": {server_message}"
     return Fail(
-        LogDuckError(
-            f"Request failed with status {status} after {max_attempts} attempts",
-            status=status,
-            body=body,
-        ),
-        f"event failed after {max_attempts} attempts",
+        LogDuckError(message, status=status, body=body, code=code),
+        f"event failed after {_attempts(attempt)}",
     )
 
 
 def decide_transport_error(
-    *, exc: Exception, attempt: int, max_attempts: int
+    *, reason: str, attempt: int, max_attempts: int, remaining: float | None = None
 ) -> Decision:
-    """Classify a network failure or timeout — no response ever arrived."""
-    if attempt < max_attempts:
-        return Retry(TRANSIENT_RETRY_SECONDS, f"request failed ({exc}), retrying")
+    """Classify a network failure or timeout — no response ever arrived.
+
+    ``reason`` is the text reported for it, chosen by the caller so that it
+    never echoes a header value.
+    """
+    if attempt < max_attempts and _fits(TRANSIENT_RETRY_SECONDS, remaining):
+        return Retry(TRANSIENT_RETRY_SECONDS, f"request failed ({reason}), retrying")
 
     return Fail(
-        LogDuckError(f"{exc} (after {max_attempts} attempts)"),
-        f"event failed after {max_attempts} attempts: {exc}",
+        LogDuckError(f"{reason} (after {_attempts(attempt)})"),
+        f"event failed after {_attempts(attempt)}: {reason}",
     )
 
 
-def parse_retry_after(header: Optional[str]) -> float:
-    """Seconds to wait, from either form the spec allows.
+def _fits(wait: float, remaining: float | None) -> bool:
+    """A wait fits when it ends before the budget does, leaving the retry some time."""
+    return remaining is None or wait < remaining
+
+
+def _attempts(count: int) -> str:
+    return "1 attempt" if count == 1 else f"{count} attempts"
+
+
+def parse_retry_after(header: str | None) -> float:
+    """Seconds to wait on a rate limit, falling back to a full window.
 
     ``Retry-After`` may be delta-seconds or an HTTP-date. Treating the date
     form as unparseable would fall back to a full minute and drop events that
     were only seconds away from being sendable.
     """
+    seconds = _retry_after_seconds(header)
+    return RETRY_AFTER_FALLBACK_SECONDS if seconds is None else seconds
+
+
+def _retry_after_seconds(header: str | None) -> float | None:
+    """Seconds from either form of ``Retry-After``; ``None`` when absent or unreadable."""
     if not header:
-        return RETRY_AFTER_FALLBACK_SECONDS
+        return None
 
     try:
-        return max(0.0, float(header))
+        seconds = float(header)
     except ValueError:
         pass
+    else:
+        # float() also accepts "nan" and "inf", which no server means.
+        return max(0.0, seconds) if math.isfinite(seconds) else None
 
     try:
         when = parsedate_to_datetime(header)
     except (TypeError, ValueError):
-        return RETRY_AFTER_FALLBACK_SECONDS
-
-    if when is None:
-        return RETRY_AFTER_FALLBACK_SECONDS
+        return None
 
     # An HTTP-date without a timezone is UTC by definition.
     if when.tzinfo is None:
-        when = when.replace(tzinfo=timezone.utc)
+        when = when.replace(tzinfo=UTC)
 
-    return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+    return max(0.0, (when - datetime.now(UTC)).total_seconds())
 
 
-def _get_header(headers: Mapping[str, str], name: str) -> Optional[str]:
-    """Case-insensitive lookup, since a plain dict is allowed here in tests."""
-    for key, value in headers.items():
-        if key.lower() == name:
-            return value
-    return None
+def _error_info(body: str) -> tuple[str | None, str | None, Mapping[str, Any]]:
+    """The server's ``{"error": {"code", "message", "details"}}``, as far as it is there.
+
+    Anything else - an empty body, HTML from a proxy, a different shape - gives
+    nothing rather than an error: the status alone still decides what happens.
+    """
+    try:
+        payload = json.loads(body)
+    except (ValueError, RecursionError):
+        return None, None, {}
+
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if not isinstance(error, dict):
+        return None, None, {}
+
+    code = error.get("code")
+    message = error.get("message")
+    details = error.get("details")
+    return (
+        code if isinstance(code, str) and code else None,
+        message if isinstance(message, str) and message else None,
+        details if isinstance(details, dict) else {},
+    )
 
 
 def _client_error_message(status: int) -> str:
+    """Used only when the server's body did not say what was wrong."""
     return {
         400: "Validation error",
-        401: "Invalid API key",
-        403: "API key expired or unauthorized",
+        401: "API key missing, invalid, expired or revoked",
+        403: (
+            "Refused: the project or environment is archived, "
+            "or this key does not allow this origin"
+        ),
+        413: "Payload too large",
     }.get(status, f"Request failed with status {status}")
