@@ -10,7 +10,7 @@ import re
 import time as _time
 import uuid
 from collections.abc import Mapping, Set
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from decimal import Decimal
 from enum import Enum
@@ -33,7 +33,7 @@ _LIMITS = {
     "subject": 500,
     "session_id": 256,
     "message": 500,
-    "emoji": 10,
+    "emoji": 32,
     "user_id": 128,
 }
 
@@ -62,14 +62,13 @@ logger = logging.getLogger("logduck")
 def _api_key_problem(api_key: str) -> str | None:
     """Why the key cannot be sent, or ``None``. Never quotes the key itself.
 
-    A control character cannot go in a header. httpx refuses it with an error
-    that echoes the whole value, so a key read from a secret file with a
-    trailing newline would otherwise reach the logs on every send.
+    Only printable ASCII can go in a header. httpx refuses anything else with
+    an error that echoes the value, which would put the key in the logs.
     """
     if not api_key:
         return "API key is not configured"
-    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in api_key):
-        return "API key is invalid: it contains a control character"
+    if any(not " " <= c <= "~" for c in api_key):
+        return "API key is invalid: it contains a character that is not printable ASCII"
     return None
 
 
@@ -93,6 +92,12 @@ def _base_url_problem(base_url: str) -> str | None:
     if parts.scheme == "http" and host not in _LOOPBACK_HOSTS:
         return "base_url must use https; plain http is allowed only for localhost"
     return None
+
+
+def _require_seconds(name: str, value: Any) -> None:
+    """Refuse a wrongly typed time limit where it is set, not on every later send."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a number of seconds, not {_type_name(value)}")
 
 
 def _limit(seconds: float | None) -> float | None:
@@ -193,6 +198,13 @@ def _utf16_len(value: str) -> int:
 
 def _type_name(value: Any) -> str:
     return f"a {type(value).__name__}"
+
+
+def _id_text(value: Any) -> Any:
+    """An ID as text: a database key is often an ``int`` or a ``UUID``."""
+    if isinstance(value, (int, uuid.UUID)) and not isinstance(value, bool):
+        return str(value)
+    return value
 
 
 def _lone_surrogate(name: str, value: str) -> str | None:
@@ -386,6 +398,10 @@ class _BaseClient:
     ) -> None:
         from . import __version__
 
+        if timeout is not None:
+            _require_seconds("timeout", timeout)
+        _require_seconds("max_retry_delay", max_retry_delay)
+
         # Surrounding whitespace is trimmed: a key read from a file or an env
         # var commonly carries a trailing newline, and no key contains one.
         self.api_key = (api_key or "").strip()
@@ -442,11 +458,9 @@ class _BaseClient:
             )
             valid = False
 
-        if self.user_id is not None and _utf16_len(self.user_id) > _LIMITS["user_id"]:
-            logger.warning(
-                "LogDuck validation failed: default user_id exceeds %d characters",
-                _LIMITS["user_id"],
-            )
+        user_id_problem = self._default_user_id_problem()
+        if user_id_problem:
+            logger.warning("LogDuck validation failed: %s", user_id_problem)
             valid = False
 
         url_problem = _base_url_problem(self.base_url)
@@ -455,6 +469,16 @@ class _BaseClient:
             valid = False
 
         return valid
+
+    def _default_user_id_problem(self) -> str | None:
+        user_id = _id_text(self.user_id)
+        if user_id is None:
+            return None
+        if not isinstance(user_id, str):
+            return f"default user_id must be a string, not {_type_name(user_id)}"
+        if _utf16_len(user_id) > _LIMITS["user_id"]:
+            return f"default user_id exceeds {_LIMITS['user_id']} characters"
+        return None
 
     # -- request construction ---------------------------------------------
 
@@ -465,6 +489,13 @@ class _BaseClient:
         )
         if configuration_problem:
             return configuration_problem
+        for name in (
+            "type", "subject", "session_id", "message", "emoji", "user_id",
+            "user_ip", "user_country", "user_region", "user_city",
+        ):
+            text = getattr(event, name)
+            if text is not None and not isinstance(text, str):
+                return f"{name} must be a string, not {_type_name(text)}"
         if not type or not type.strip():
             return "type is required"
         if _utf16_len(type) > _LIMITS["type"]:
@@ -482,9 +513,8 @@ class _BaseClient:
             text = getattr(event, name)
             if text is not None and _utf16_len(text) > _LIMITS[name]:
                 return f"{name} exceeds {_LIMITS[name]} characters"
-        if event.user_id is None and self.user_id is not None:
-            if _utf16_len(self.user_id) > _LIMITS["user_id"]:
-                return f"default user_id exceeds {_LIMITS['user_id']} characters"
+        if event.user_id is None and (problem := self._default_user_id_problem()):
+            return problem
         if location_problem := _location_problem(event):
             return location_problem
         # The server requires a zone, and silently assuming UTC would mislabel
@@ -513,7 +543,7 @@ class _BaseClient:
 
     def _user_id_for(self, event: _Event) -> str | None:
         """``None`` falls back to the default; empty is how an event says it has no user."""
-        return (self.user_id if event.user_id is None else event.user_id) or None
+        return _id_text(self.user_id if event.user_id is None else event.user_id) or None
 
     def _body(self, event: _Event) -> bytes:
         """The request body, serialised before anything is sent.
@@ -577,6 +607,12 @@ class _BaseClient:
         cause: Exception | None = None
         status, code = 400, None
         try:
+            event = replace(
+                event,
+                subject=_id_text(event.subject),
+                session_id=_id_text(event.session_id),
+                user_id=_id_text(event.user_id),
+            )
             error = self._validate_event(event)
             if error is None:
                 return self._body(event)
@@ -823,7 +859,7 @@ class LogDuckClient(_BaseClient):
         if deadline is not None:
             request.extensions["timeout"] = _RemainingTimeouts(deadline)
 
-        response = self._http.send(request, stream=True)
+        response = self._http.send(request, stream=True, follow_redirects=False)
         try:
             content = bytearray()
             for chunk in response.iter_bytes():
@@ -833,8 +869,7 @@ class LogDuckClient(_BaseClient):
         finally:
             response.close()
 
-        text = bytes(content).decode(response.charset_encoding or "utf-8", errors="replace")
-        return response.status_code, response.headers, text
+        return response.status_code, response.headers, content.decode("utf-8", errors="replace")
 
     def close(self) -> None:
         """Close the connection pool, unless it was passed in."""
@@ -906,7 +941,11 @@ class AsyncLogDuckClient(_BaseClient):
         loop = asyncio.get_running_loop()
         pool = self._pool
         if pool is None or pool[0] is not loop:
-            pool = (loop, httpx.AsyncClient(timeout=self.timeout))
+            # No cap on connections. httpx's own pool of 100 loses a slot for a
+            # request cancelled while it waits for one, so a burst that timed
+            # out would leave the client unable to send at all.
+            limits = httpx.Limits(max_connections=None, max_keepalive_connections=20)
+            pool = (loop, httpx.AsyncClient(timeout=self.timeout, limits=limits))
             self._pool = pool
         return pool[1]
 
@@ -953,8 +992,13 @@ class AsyncLogDuckClient(_BaseClient):
             limit = budget.next_attempt()
             try:
                 async with asyncio.timeout(limit):
+                    # The key must not follow a redirect, whatever the client passed in does.
                     response = await self._http().post(
-                        self._url, content=body, headers=self._headers(key), timeout=limit
+                        self._url,
+                        content=body,
+                        headers=self._headers(key),
+                        timeout=limit,
+                        follow_redirects=False,
                     )
             except (httpx.HTTPError, TimeoutError) as exc:
                 decision = self._transport_failure(exc, attempt, budget.remaining())

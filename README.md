@@ -71,7 +71,7 @@ logduck.send(
     message="Order placed on the Pro plan",         # optional — the push notification body, max 500 chars
     time=datetime.now(timezone.utc),                # optional — must carry a timezone; defaults to when the server received it
     data={"total": 4999, "currency": "NOK"},        # optional — a mapping, max 56 KiB as compact JSON
-    emoji="🛒",                                      # optional — shown next to the event, max 10 chars
+    emoji="🛒",                                      # optional — shown next to the event, max 32 chars
     user_id="user_42",                              # optional — who did it, max 128 chars; more under The end user
 )
 ```
@@ -83,9 +83,15 @@ as two.
 (as a number), `UUID` (as a string), `Enum` (as its value) and sets (as lists).
 A `datetime` without a timezone is refused, in `data` and in `time` alike: the
 server cannot place it. A `time` given as a string must include its offset.
+An event whose `data` holds anything else, `NaN` or an infinity is refused before
+it is sent. Send an integer above 2^53 as a string: the server reads JSON numbers
+as doubles and would round it.
 
-The API key is trimmed of surrounding whitespace. A key that is empty or holds a
-control character, or a `base_url` that is not an absolute `https` URL (plain
+`subject`, `session_id` and `user_id` may also be an `int` or a `UUID`, which is
+sent as text.
+
+The API key is trimmed of surrounding whitespace. A key that is empty or holds
+anything but printable ASCII, or a `base_url` that is not an absolute `https` URL (plain
 `http` is accepted only for `localhost`, `127.0.0.1` and `::1`), is a
 configuration error: `validate_configuration()` returns `False`, and every send
 fails at once without a request. The key never appears in a log line or an error.
@@ -130,7 +136,7 @@ logduck.send(
 
 **Where the user is.** An event from your server is otherwise placed where the server is. Send one of these:
 
-- `user_ip`: the user's address, for example from `X-Forwarded-For`. LogDuck looks up the location and does not store the address. It is personal data, so your privacy notice should say that you send it. Leave it out in an app on the user's own device, where LogDuck already sees the address.
+- `user_ip`: the user's address, for example the first address in `X-Forwarded-For`, without a port. LogDuck looks up the location and does not store the address. It is personal data, so your privacy notice should say that you send it. Leave it out in an app on the user's own device, where LogDuck already sees the address.
 - `user_country` (two-letter code), with `user_region` and `user_city` by name. Add the region when the city's name is not unique in its country.
 - `user_latitude` and `user_longitude`, together. They are rounded to 2 decimals, about 1 km, before they are sent.
 
@@ -186,7 +192,7 @@ except LogDuckError as error:
 
 `LogDuckError` carries `message`, `status`, `code` (the server's error code),
 `body` and `retry_after`. Its message is the server's own when the response has
-one.
+one, except on a 429, where it also says how long to wait.
 
 | Status | `code` | Meaning |
 |---|---|---|

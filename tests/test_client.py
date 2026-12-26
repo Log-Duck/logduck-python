@@ -141,7 +141,7 @@ def test_rejects_an_empty_type_without_touching_the_network(client: LogDuckClien
         ("subject", {"type": "ok", "subject": "a" * 501}),
         ("session_id", {"type": "ok", "session_id": "a" * 257}),
         ("message", {"type": "ok", "message": "a" * 501}),
-        ("emoji", {"type": "ok", "emoji": "a" * 11}),
+        ("emoji", {"type": "ok", "emoji": "a" * 33}),
     ],
 )
 @respx.mock
@@ -365,7 +365,7 @@ def test_data_that_is_not_a_mapping_fails_instead_of_raising(client: LogDuckClie
 def test_a_wrongly_typed_argument_fails_instead_of_raising(client: LogDuckClient) -> None:
     route = respx.post(ENDPOINT).mock(return_value=accepted())
 
-    assert client.send("order.placed", subject=42) is None  # type: ignore[arg-type]
+    assert client.send("order.placed", message=42) is None  # type: ignore[arg-type]
     assert not route.called
 
 
@@ -382,12 +382,12 @@ def test_refuses_a_time_without_a_timezone(strict_client: LogDuckClient) -> None
 
 @respx.mock
 def test_lengths_are_counted_in_utf16_code_units(client: LogDuckClient) -> None:
-    # The server counts as JavaScript does. The family emoji is 7 code points
-    # but 11 UTF-16 units, so len() let it through to a 400.
+    # The server counts as JavaScript does. Three family emoji are 21 code points
+    # but 33 UTF-16 units, so len() would let them through to a 400.
     route = respx.post(ENDPOINT).mock(return_value=accepted())
 
     family = "\U0001f468\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466"
-    assert client.send("order.placed", emoji=family) is None
+    assert client.send("order.placed", emoji=family * 3) is None
     assert client.send("order.placed", subject="\U0001f986" * 251) is None
     assert not route.called
 
@@ -736,10 +736,11 @@ def test_trims_whitespace_around_the_api_key() -> None:
 
 
 @pytest.mark.parametrize(
-    "key", ["ld_SECRET\r\nX-Evil: 1", "ld_SE\nCRET", "ld_SE\tCRET", "ld_SE\x7fCRET"]
+    "key",
+    ["ld_SECRET\r\nX-Evil: 1", "ld_SE\nCRET", "ld_SE\tCRET", "ld_SE\x7fCRET", "ld_SE\u00e6CRET"],
 )
 @respx.mock
-def test_an_api_key_with_a_control_character_never_reaches_a_log_or_an_error(
+def test_an_api_key_a_header_cannot_carry_never_reaches_a_log_or_an_error(
     key: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     route = respx.post(ENDPOINT).mock(return_value=accepted())
@@ -1091,3 +1092,111 @@ def test_a_date_is_refused_as_time(strict_client: LogDuckClient) -> None:
 
     assert excinfo.value.status == 400
     assert not route.called
+
+
+# -- wrongly typed settings and IDs -----------------------------------------
+
+
+@respx.mock
+def test_an_id_may_be_an_int_or_a_uuid(client: LogDuckClient) -> None:
+    route = respx.post(ENDPOINT).mock(return_value=accepted())
+    session = uuid.uuid4()
+
+    client.user_id = 42  # type: ignore[assignment]
+    client.send("order.placed", subject=9127, session_id=session)  # type: ignore[arg-type]
+
+    sent = json.loads(route.calls.last.request.content)
+    assert (sent["subject"], sent["sessionid"], sent["userid"]) == ("9127", str(session), "42")
+    assert client.validate_configuration() is True
+
+
+@respx.mock
+def test_a_field_of_the_wrong_type_is_named(strict_client: LogDuckClient) -> None:
+    route = respx.post(ENDPOINT).mock(return_value=accepted())
+
+    with pytest.raises(LogDuckError, match="message must be a string, not a dict"):
+        strict_client.send("order.placed", message={})  # type: ignore[arg-type]
+    strict_client.user_id = ["a"]  # type: ignore[assignment]
+    with pytest.raises(LogDuckError, match="default user_id must be a string, not a list"):
+        strict_client.send("order.placed")
+
+    assert strict_client.validate_configuration() is False
+    assert not route.called
+
+
+@pytest.mark.parametrize("cls", [LogDuckClient, AsyncLogDuckClient])
+@pytest.mark.parametrize(
+    "option",
+    [{"timeout": "30"}, {"timeout": httpx.Timeout(5)}, {"max_retry_delay": None}],
+)
+def test_a_wrongly_typed_limit_is_refused_by_the_constructor(cls: type, option: dict) -> None:
+    with pytest.raises(TypeError, match="must be a number of seconds"):
+        cls("ld_test_key", "test-suite", **option)
+
+
+# -- the connection ---------------------------------------------------------
+
+
+@respx.mock
+async def test_the_key_never_follows_a_redirect() -> None:
+    respx.post(ENDPOINT).mock(
+        return_value=httpx.Response(307, headers={"Location": "https://elsewhere.example/"})
+    )
+    elsewhere = respx.post("https://elsewhere.example/").mock(return_value=accepted())
+
+    with httpx.Client(follow_redirects=True) as http:
+        assert LogDuckClient("ld_test_key", "test-suite", http_client=http).send("a.b") is None
+    async with httpx.AsyncClient(follow_redirects=True) as async_http:
+        async_client = AsyncLogDuckClient("ld_test_key", "test-suite", http_client=async_http)
+        assert await async_client.send("a.b") is None
+
+    assert not elsewhere.called
+
+
+async def test_the_async_client_recovers_after_a_burst_that_timed_out() -> None:
+    hanging = True
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+            if hanging:
+                await asyncio.sleep(30)
+            length = int(head.lower().split(b"content-length: ")[1].split(b"\r\n")[0])
+            await reader.readexactly(length)
+            body = accepted().content
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+            await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0, backlog=1024)
+    port = server.sockets[0].getsockname()[1]
+    client = AsyncLogDuckClient(
+        "ld_test_key",
+        "test-suite",
+        base_url=f"http://127.0.0.1:{port}",
+        timeout=1,
+        retry_enabled=False,
+    )
+
+    burst = await asyncio.gather(*(client.send("a.b") for _ in range(300)))
+    hanging = False
+    after = await asyncio.gather(*(client.send("a.b") for _ in range(5)))
+
+    assert burst == [None] * 300
+    assert all(after)
+    await client.aclose()
+    server.close()
+
+
+@respx.mock
+def test_an_unknown_response_charset_is_read_as_utf8(client: LogDuckClient) -> None:
+    respx.post(ENDPOINT).mock(
+        return_value=httpx.Response(
+            200, content=accepted().content, headers={"Content-Type": "application/json; charset=x"}
+        )
+    )
+
+    assert client.send("a.b") is not None
