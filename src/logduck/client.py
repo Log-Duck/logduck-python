@@ -6,9 +6,11 @@ import asyncio
 import json
 import logging
 import math
+import re
 import time as _time
 import uuid
 from collections.abc import Mapping, Set
+from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 from enum import Enum
@@ -32,7 +34,18 @@ _LIMITS = {
     "session_id": 256,
     "message": 500,
     "emoji": 10,
+    "user_id": 128,
 }
+
+#: The server's rule for a type, which it lowercases first.
+_TYPE_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9_.]*")
+
+_COUNTRY_PATTERN = re.compile(r"[A-Za-z]{2}")
+
+#: A name with none of these looks empty, so the server refuses it.
+_VISIBLE_CHARACTER = re.compile(r"[^\s\u200b-\u200d\u2060\ufeff]")
+
+_PLACE_NAME_MAX = 100
 
 #: The most ``data`` may weigh, as compact JSON in UTF-8 bytes - the server's
 #: own rule. The whole request body is capped at 64 KiB, which leaves room for
@@ -198,6 +211,69 @@ def _lone_surrogate(name: str, value: str) -> str | None:
     return None
 
 
+@dataclass(frozen=True)
+class _Event:
+    """The arguments of one ``send``, as the caller passed them."""
+
+    type: str
+    subject: str | None
+    session_id: str | None
+    message: str | None
+    time: datetime | str | None
+    data: Mapping[str, Any] | None
+    emoji: str | None
+    user_id: str | None
+    user_ip: str | None
+    user_country: str | None
+    user_region: str | None
+    user_city: str | None
+    user_latitude: float | Decimal | None
+    user_longitude: float | Decimal | None
+
+
+def _location_problem(event: _Event) -> str | None:
+    """What is wrong with where the event says its user is, or ``None``. The server's rules."""
+    # The format is left to the server: ipaddress accepts forms it refuses.
+    if event.user_ip is not None and not event.user_ip.strip():
+        return "user_ip must not be blank; leave it out instead"
+    if event.user_country is not None and not _COUNTRY_PATTERN.fullmatch(event.user_country):
+        return 'user_country must be a two-letter ISO 3166-1 code, e.g. "NO"'
+    for name, place in (("user_region", event.user_region), ("user_city", event.user_city)):
+        if place is None:
+            continue
+        if not _VISIBLE_CHARACTER.search(place):
+            return f"{name} must not be blank; leave it out instead"
+        if _utf16_len(place.strip()) > _PLACE_NAME_MAX:
+            return f"{name} exceeds {_PLACE_NAME_MAX} characters"
+        if event.user_country is None:
+            return f"user_country is required with {name}"
+    if (event.user_latitude is None) != (event.user_longitude is None):
+        return "user_latitude and user_longitude must be set together"
+    for name, degrees, limit in (
+        ("user_latitude", event.user_latitude, 90),
+        ("user_longitude", event.user_longitude, 180),
+    ):
+        if degrees is None:
+            continue
+        # Written so that NaN fails too. A bool is an int, but never a position.
+        if (
+            isinstance(degrees, bool)
+            or not isinstance(degrees, (int, float, Decimal))
+            or not abs(float(degrees)) <= limit
+        ):
+            return f"{name} must be a number between -{limit} and {limit}"
+    return None
+
+
+def _coordinate(degrees: float | Decimal) -> str:
+    """Two decimals, about 1 km: what the server keeps.
+
+    Rounding here means an exact position never leaves the process. A string
+    because CloudEvents has no decimal type.
+    """
+    return f"{float(degrees):.2f}"
+
+
 def _js_number(value: float) -> str:
     """``value`` as JavaScript's ``Number.prototype.toString`` writes it.
 
@@ -301,6 +377,7 @@ class _BaseClient:
         api_key: str,
         source: str,
         *,
+        user_id: str | None = None,
         throw_on_error: bool = False,
         retry_enabled: bool = True,
         max_retry_delay: float = 10.0,
@@ -313,6 +390,11 @@ class _BaseClient:
         # var commonly carries a trailing newline, and no key contains one.
         self.api_key = (api_key or "").strip()
         self.source = source or ""
+        #: The user ID for events that set none of their own. Set it at sign-in
+        #: and to ``None`` at sign-out, in an app with one signed-in user. Not
+        #: for a server that handles several users, where it would put one
+        #: person's ID on another's events.
+        self.user_id = user_id
         self.throw_on_error = throw_on_error
         self.retry_enabled = retry_enabled
         self.max_retry_delay = max_retry_delay
@@ -360,6 +442,13 @@ class _BaseClient:
             )
             valid = False
 
+        if self.user_id is not None and _utf16_len(self.user_id) > _LIMITS["user_id"]:
+            logger.warning(
+                "LogDuck validation failed: default user_id exceeds %d characters",
+                _LIMITS["user_id"],
+            )
+            valid = False
+
         url_problem = _base_url_problem(self.base_url)
         if url_problem:
             logger.warning("LogDuck validation failed: %s", url_problem)
@@ -369,16 +458,8 @@ class _BaseClient:
 
     # -- request construction ---------------------------------------------
 
-    def _validate_event(
-        self,
-        type: str,
-        subject: str | None,
-        session_id: str | None,
-        message: str | None,
-        time: datetime | str | None,
-        data: Mapping[str, Any] | None,
-        emoji: str | None,
-    ) -> str | None:
+    def _validate_event(self, event: _Event) -> str | None:
+        type, time, data = event.type, event.time, event.data
         configuration_problem = _api_key_problem(self.api_key) or _base_url_problem(
             self.base_url
         )
@@ -388,18 +469,24 @@ class _BaseClient:
             return "type is required"
         if _utf16_len(type) > _LIMITS["type"]:
             return f"type exceeds {_LIMITS['type']} characters"
+        if not _TYPE_PATTERN.fullmatch(type):
+            return (
+                "type may contain only letters, digits, underscores and dots, "
+                "and must start with a letter"
+            )
         if not self.source:
             return "source is not configured"
         if _utf16_len(self.source) > _LIMITS["source"]:
             return f"source exceeds {_LIMITS['source']} characters"
-        if subject is not None and _utf16_len(subject) > _LIMITS["subject"]:
-            return f"subject exceeds {_LIMITS['subject']} characters"
-        if session_id is not None and _utf16_len(session_id) > _LIMITS["session_id"]:
-            return f"session_id exceeds {_LIMITS['session_id']} characters"
-        if message is not None and _utf16_len(message) > _LIMITS["message"]:
-            return f"message exceeds {_LIMITS['message']} characters"
-        if emoji is not None and _utf16_len(emoji) > _LIMITS["emoji"]:
-            return f"emoji exceeds {_LIMITS['emoji']} characters"
+        for name in ("subject", "session_id", "message", "emoji", "user_id"):
+            text = getattr(event, name)
+            if text is not None and _utf16_len(text) > _LIMITS[name]:
+                return f"{name} exceeds {_LIMITS[name]} characters"
+        if event.user_id is None and self.user_id is not None:
+            if _utf16_len(self.user_id) > _LIMITS["user_id"]:
+                return f"default user_id exceeds {_LIMITS['user_id']} characters"
+        if location_problem := _location_problem(event):
+            return location_problem
         # The server requires a zone, and silently assuming UTC would mislabel
         # every local time - datetime.now() and datetime.utcnow() are both naive.
         if time is not None and not isinstance(time, (datetime, str)):
@@ -412,8 +499,11 @@ class _BaseClient:
         if isinstance(time, datetime) and time.utcoffset() is None:
             return "time has no timezone; use an aware datetime, e.g. datetime.now(timezone.utc)"
         for name, value in (
-            ("type", type), ("source", self.source), ("subject", subject),
-            ("session_id", session_id), ("message", message), ("time", time), ("emoji", emoji),
+            ("type", type), ("source", self.source), ("subject", event.subject),
+            ("session_id", event.session_id), ("message", event.message), ("time", time),
+            ("emoji", event.emoji), ("user_id", self._user_id_for(event)),
+            ("user_ip", event.user_ip), ("user_region", event.user_region),
+            ("user_city", event.user_city),
         ):
             if isinstance(value, str) and (problem := _lone_surrogate(name, value)):
                 return problem
@@ -421,40 +511,42 @@ class _BaseClient:
             return "data must be a mapping"
         return None
 
-    def _body(
-        self,
-        type: str,
-        subject: str | None,
-        session_id: str | None,
-        message: str | None,
-        time: datetime | str | None,
-        data: Mapping[str, Any] | None,
-        emoji: str | None,
-    ) -> bytes:
+    def _user_id_for(self, event: _Event) -> str | None:
+        """``None`` falls back to the default; empty is how an event says it has no user."""
+        return (self.user_id if event.user_id is None else event.user_id) or None
+
+    def _body(self, event: _Event) -> bytes:
         """The request body, serialised before anything is sent.
 
         Data the SDK cannot encode, or that the server would refuse as too
         large, then goes through the same failure path as any other invalid
         event instead of surfacing as an exception from inside httpx.
         """
-        payload: dict[str, Any] = {"type": type, "source": self.source}
+        payload: dict[str, Any] = {"type": event.type, "source": self.source}
 
         # Absent fields are omitted rather than sent as null, so the payload
         # stays honest about what the caller actually set.
-        if subject is not None:
-            payload["subject"] = subject
-        if session_id is not None:
-            # Lowercase on the wire: a CloudEvents extension attribute name must
-            # be lowercase alphanumeric, and the server discards what it does
-            # not recognise rather than erroring.
-            payload["sessionid"] = session_id
-        if message is not None:
-            payload["message"] = message
-        if time is not None:
-            payload["time"] = time.isoformat() if isinstance(time, datetime) else time
-        if emoji is not None:
-            payload["emoji"] = emoji
+        # Lowercase on the wire: a CloudEvents extension attribute name must be
+        # lowercase alphanumeric, and the server discards what it does not
+        # recognise rather than erroring.
+        time, latitude, longitude = event.time, event.user_latitude, event.user_longitude
+        optional = {
+            "subject": event.subject,
+            "sessionid": event.session_id,
+            "message": event.message,
+            "time": time.isoformat() if isinstance(time, datetime) else time,
+            "emoji": event.emoji,
+            "userid": self._user_id_for(event),
+            "userip": event.user_ip,
+            "usercountry": event.user_country,
+            "userregion": event.user_region,
+            "usercity": event.user_city,
+            "userlat": None if latitude is None else _coordinate(latitude),
+            "userlon": None if longitude is None else _coordinate(longitude),
+        }
+        payload.update({name: value for name, value in optional.items() if value is not None})
 
+        data = event.data
         body = _dumps(payload)
         if data is not None:
             encoded = _dumps(dict(data))
@@ -475,16 +567,7 @@ class _BaseClient:
             )
         return raw
 
-    def _prepare(
-        self,
-        type: str,
-        subject: str | None,
-        session_id: str | None,
-        message: str | None,
-        time: datetime | str | None,
-        data: Mapping[str, Any] | None,
-        emoji: str | None,
-    ) -> bytes | None:
+    def _prepare(self, event: _Event) -> bytes | None:
         """Validate and serialise the event, or fail and return ``None``.
 
         With ``throw_on_error`` off nothing the caller passed may escape as an
@@ -494,9 +577,9 @@ class _BaseClient:
         cause: Exception | None = None
         status, code = 400, None
         try:
-            error = self._validate_event(type, subject, session_id, message, time, data, emoji)
+            error = self._validate_event(event)
             if error is None:
-                return self._body(type, subject, session_id, message, time, data, emoji)
+                return self._body(event)
         except _InvalidEvent as exc:
             error, cause, status, code = str(exc), exc, exc.status, exc.code
         except Exception as exc:
@@ -636,6 +719,7 @@ class LogDuckClient(_BaseClient):
         api_key: str,
         source: str,
         *,
+        user_id: str | None = None,
         throw_on_error: bool = False,
         retry_enabled: bool = True,
         max_retry_delay: float = 10.0,
@@ -646,6 +730,7 @@ class LogDuckClient(_BaseClient):
         super().__init__(
             api_key,
             source,
+            user_id=user_id,
             throw_on_error=throw_on_error,
             retry_enabled=retry_enabled,
             max_retry_delay=max_retry_delay,
@@ -665,17 +750,33 @@ class LogDuckClient(_BaseClient):
         time: datetime | str | None = None,
         data: Mapping[str, Any] | None = None,
         emoji: str | None = None,
+        user_id: str | None = None,
+        user_ip: str | None = None,
+        user_country: str | None = None,
+        user_region: str | None = None,
+        user_city: str | None = None,
+        user_latitude: float | Decimal | None = None,
+        user_longitude: float | Decimal | None = None,
     ) -> EventResponse | None:
         """Send one event.
 
         Returns the created event, or ``None`` when the send failed and
         ``throw_on_error`` is off (the default).
 
+        ``user_id`` is who acted, ``subject`` what it happened to. ``user_ip``
+        or the fields after it say where that person is, for a server that
+        sends events on their behalf; see the README.
+
         Never blocks longer than ``timeout + max_retry_delay`` (40 s by
         default): ``timeout`` limits each attempt as a whole, and a retry that
         would not end inside that total is not attempted.
         """
-        body = self._prepare(type, subject, session_id, message, time, data, emoji)
+        body = self._prepare(
+            _Event(
+                type, subject, session_id, message, time, data, emoji, user_id, user_ip,
+                user_country, user_region, user_city, user_latitude, user_longitude,
+            )
+        )
         if body is None:
             return None
 
@@ -766,6 +867,7 @@ class AsyncLogDuckClient(_BaseClient):
         api_key: str,
         source: str,
         *,
+        user_id: str | None = None,
         throw_on_error: bool = False,
         retry_enabled: bool = True,
         max_retry_delay: float = 10.0,
@@ -776,6 +878,7 @@ class AsyncLogDuckClient(_BaseClient):
         super().__init__(
             api_key,
             source,
+            user_id=user_id,
             throw_on_error=throw_on_error,
             retry_enabled=retry_enabled,
             max_retry_delay=max_retry_delay,
@@ -813,6 +916,13 @@ class AsyncLogDuckClient(_BaseClient):
         time: datetime | str | None = None,
         data: Mapping[str, Any] | None = None,
         emoji: str | None = None,
+        user_id: str | None = None,
+        user_ip: str | None = None,
+        user_country: str | None = None,
+        user_region: str | None = None,
+        user_city: str | None = None,
+        user_latitude: float | Decimal | None = None,
+        user_longitude: float | Decimal | None = None,
     ) -> EventResponse | None:
         """Send one event. See :meth:`LogDuckClient.send`.
 
@@ -820,7 +930,12 @@ class AsyncLogDuckClient(_BaseClient):
         propagates whatever ``throw_on_error`` says, because it is the caller's
         decision rather than a failure.
         """
-        body = self._prepare(type, subject, session_id, message, time, data, emoji)
+        body = self._prepare(
+            _Event(
+                type, subject, session_id, message, time, data, emoji, user_id, user_ip,
+                user_country, user_region, user_city, user_latitude, user_longitude,
+            )
+        )
         if body is None:
             return None
 

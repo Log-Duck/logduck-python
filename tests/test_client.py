@@ -205,6 +205,7 @@ def test_the_constructor_signature_lists_every_option(cls: type) -> None:
     assert list(params) == [
         "api_key",
         "source",
+        "user_id",
         "throw_on_error",
         "retry_enabled",
         "max_retry_delay",

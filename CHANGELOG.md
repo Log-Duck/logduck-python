@@ -10,6 +10,7 @@ The first beta. Until 1.1.0, a new minor version may contain breaking changes; t
 
 ### Changed
 
+- An event type the server would refuse, such as `order-placed`, is refused before it is sent.
 - Requires Python 3.11 or newer; tested on 3.11 to 3.15. 3.9 and 3.10 are end of life.
 - `timeout` limits each attempt as a whole, not each network read, and a send
   never blocks longer than `timeout + max_retry_delay` (40 s by default). A
@@ -22,6 +23,8 @@ The first beta. Until 1.1.0, a new minor version may contain breaking changes; t
 
 ### Added
 
+- `user_id` on an event: the end user who acted, with the client's `user_id` as the default for events that set none.
+- Where the end user is: `user_ip`, `user_country`, `user_region`, `user_city`, `user_latitude` and `user_longitude`.
 - `LogDuckError.code`: the server's error code, e.g. `EVENT_CAP_EXCEEDED`.
 - `data` may hold `datetime`, `date`, `Decimal`, `UUID`, `Enum` and sets.
 - The constructors list every option, so IDEs, type checkers and `help()` see them.

@@ -55,6 +55,7 @@ from logduck import LogDuckClient
 logduck = LogDuckClient(
     api_key=os.environ["LOGDUCK_API_KEY"],  # required — your key, starts with `ld_`
     source="checkout-api",                  # required — which app sent this, max 200 chars
+    user_id=None,                           # optional — user ID for events without one, see The end user
     throw_on_error=False,                   # optional, default False — True raises instead of returning None
     retry_enabled=True,                     # optional, default True  — retry once on 5xx, network errors and 429
     max_retry_delay=10.0,                   # optional, default 10.0  — the longest wait for a retry, seconds
@@ -65,12 +66,13 @@ logduck = LogDuckClient(
 
 logduck.send(
     "order.placed",                                 # required — max 100 chars, naming rule below
-    subject="order_9127",                           # optional — what the event is about, max 500 chars
+    subject="order_9127",                           # optional — what it happened to, max 500 chars
     session_id="sess_8f21c",                        # optional — groups related events, max 256 chars
     message="Order placed on the Pro plan",         # optional — the push notification body, max 500 chars
     time=datetime.now(timezone.utc),                # optional — must carry a timezone; defaults to when the server received it
     data={"total": 4999, "currency": "NOK"},        # optional — a mapping, max 56 KiB as compact JSON
     emoji="🛒",                                      # optional — shown next to the event, max 10 chars
+    user_id="user_42",                              # optional — who did it, max 128 chars; more under The end user
 )
 ```
 
@@ -106,10 +108,33 @@ extension attribute name must be lowercase alphanumeric — so `session_id` goes
 out as `sessionid`. The SDK maps it for you; you only need this when comparing
 against the raw HTTP API.
 
-**Naming `type`:** the server lowercases it and requires `^[a-z][a-z0-9_.]*$` —
-letters, digits, `_` and `.`, starting with a letter. So `order.placed` and
-`user.signup_completed` are fine; `order-placed` is rejected with a 400. Dots
-are the conventional separator.
+**Naming `type`:** letters, digits, `_` and `.`, starting with a letter. So
+`order.placed` and `user.signup_completed` are fine; `order-placed` is refused
+before it is sent. The server lowercases the type. Dots are the conventional
+separator.
+
+## The end user
+
+An event can say who acted and where they are:
+
+```python
+logduck.send(
+    "order.placed",
+    subject="order_9127",     # what it happened to
+    user_id="user_42",        # who did it
+    user_ip="203.0.113.7",    # where they are; only from a server
+)
+```
+
+**`user_id`** is your own id for the person. Use an opaque id, not an email address. In an app with one signed-in user, set the default instead, with the `user_id` option or `logduck.user_id = "user_42"` at sign-in and `logduck.user_id = None` at sign-out. It applies to every event that sets none of its own; an empty `user_id` on an event sends no user id. Leave the default unset on a server that handles several users.
+
+**Where the user is.** An event from your server is otherwise placed where the server is. Send one of these:
+
+- `user_ip`: the user's address, for example from `X-Forwarded-For`. LogDuck looks up the location and does not store the address. It is personal data, so your privacy notice should say that you send it. Leave it out in an app on the user's own device, where LogDuck already sees the address.
+- `user_country` (two-letter code), with `user_region` and `user_city` by name. Add the region when the city's name is not unique in its country.
+- `user_latitude` and `user_longitude`, together. They are rounded to 2 decimals, about 1 km, before they are sent.
+
+If you set any of the last two, `user_ip` is ignored.
 
 ## Errors
 
@@ -206,7 +231,9 @@ A send never blocks longer than `timeout + max_retry_delay` — 40 seconds by
 default. `timeout` limits each attempt as a whole (connecting, sending, and
 reading the entire response), not each network read. The total is measured from
 the start of `send`; a retry whose wait would not end inside it is not attempted,
-and running out is reported as a timeout, exactly like an attempt that timed out.
+and running out is reported as a timeout, exactly like an attempt that timed out. One exception, in the synchronous
+client: a server that sends its response headers a few bytes at a time can keep
+an attempt going past the limit.
 
 ## What the server adds
 
